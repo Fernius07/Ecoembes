@@ -1,9 +1,6 @@
-.gradle/
-build/
-bin/
-out/
-.idea/
-*.iml
-*.log
+**/build/
+**/.gradle/
+**/bin/
+**/data/
 .DS_Store
-enunciado/
+Thumbs.db

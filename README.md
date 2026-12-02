@@ -1,4 +1,4 @@
-# Proyecto Ecoembes — Servidor Ecoembes (Prototipo 1)
+# Proyecto Ecoembes — Prototipo 2
 
 Sistema distribuido para la gestión inteligente del reciclaje de envases desarrollado en la asignatura **Diseño de Software** (Facultad de Ingeniería — Universidad de Deusto).
 
@@ -7,363 +7,302 @@ Sistema distribuido para la gestión inteligente del reciclaje de envases desarr
 
 ---
 
-## 1. Descripción del Proyecto y Alcance del Prototipo 1
+## 1. Descripción del Proyecto y Alcance del Prototipo 2
 
 El sistema **Ecoembes** da soporte a la gestión de contenedores de recogida selectiva equipados con sensores **RecycloBin UltraEye** (que transmiten diariamente las toneladas estimadas y el nivel de llenado) y a la asignación de dichos contenedores a plantas de reciclaje externas (**PlasSB Ltd.** y **ContSocket Ltd.**), las cuales publican su capacidad disponible en toneladas con 10 días de antelación.
 
-En este **Prototipo 1** se implementa la primera versión funcional del **Servidor Ecoembes**:
-- **Almacenamiento en memoria:** toda la información del dominio (personal, contenedores, históricos diarios, capacidades de plantas y asignaciones) se gestiona en memoria sin base de datos, precargando un conjunto de datos de prueba al iniciar la aplicación (`InicializadorDatos`).
-- **Simulación desacoplada de servicios externos:** la comunicación con las plantas `PlasSB Ltd.` y `ContSocket Ltd.` se simula en la capa de pasarelas (`com.ecoembes.externo`) tras una interfaz común (`PasarelaPlanta`), permitiendo incorporar nuevas plantas de reciclaje sin modificar los servicios de negocio.
-- **Documentación interactiva con Swagger / OpenAPI:** todos los puntos de acceso del API REST están documentados y pueden probarse directamente desde la interfaz web de **Swagger UI**.
+En este **Prototipo 2** se evoluciona el Prototipo 1 dividiendo la solución en **3 proyectos Gradle independientes**, incorporando **persistencia real en base de datos H2 en disco** y **comunicación real con los dos servicios externos**:
+
+| Proyecto | Tecnología | Puerto | Persistencia |
+|---|---|---|---|
+| [`servidor-ecoembes`](servidor-ecoembes/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8080` | H2 en disco (`./data/ecoembesdb`) + sesiones en memoria |
+| [`servidor-plassb`](servidor-plassb/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8081` | H2 en disco (`./data/plassbdb`) |
+| [`servidor-contsocket`](servidor-contsocket/) | Java 17 (`ServerSocket` TCP multihilo) | `9090` | En memoria (`ConcurrentHashMap` + lista concurrente) |
 
 ---
 
 ## 2. Arquitectura y Patrones de Diseño Aplicados
 
-El servidor sigue una arquitectura en capas organizada bajo el paquete base `com.ecoembes`:
+### 2.1. Organización de Paquetes del Servidor Ecoembes (`com.ecoembes`)
 
 ```text
 com.ecoembes
- ├── fachada       -> EcoembesController (Patrón Fachada)
+ ├── fachada       -> EcoembesController (Patrón Fachada REST)
  ├── servicio      -> ServicioAutenticacion, ServicioContenedores, ServicioPlantas, ServicioAsignaciones (Patrón Servicio de Aplicación)
- ├── dto           -> Clases de transferencia de datos de entrada y salida del API REST (Patrón DTO)
- ├── ensamblador   -> EnsambladorDTO (Patrón Ensamblador: conversión entre objetos de dominio y DTOs)
- ├── estado        -> EstadoServidor (Patrón Gestión de Estado: gestión de sesiones y tokens activos en memoria)
- ├── externo       -> PasarelaPlanta, PasarelaPlasSB, PasarelaContSocket, RegistroPasarelasPlanta (Patrón Pasarela)
- ├── dominio       -> Contenedor, RegistroEstadoContenedor, PlantaReciclaje, CapacidadDiariaPlanta, PersonalEcoembes, Asignacion, NivelLlenado
- ├── repositorio   -> Interfaces de repositorio e implementaciones en memoria (*Memoria)
- ├── configuracion -> InicializadorDatos y ConfiguracionOpenApi
- └── excepcion     -> Excepciones de negocio y ManejadorGlobalExcepciones (@RestControllerAdvice)
+ ├── dto           -> Records DTO de entrada/salida y ErrorDTO (Patrón DTO)
+ ├── ensamblador   -> EnsambladorDTO (Patrón Ensamblador)
+ ├── estado        -> EstadoServidor (Patrón Gestión de Estado: sesiones/tokens en memoria)
+ ├── externo       -> PasarelaPlanta, PasarelaPlasSB, PasarelaContSocket, FactoriaPasarelasPlanta (Patrones Service Gateway y Factoría)
+ ├── dao           -> PersonalDAO, ContenedorDAO, PlantaDAO, AsignacionDAO (Patrón DAO sobre JpaRepository)
+ ├── dominio       -> PersonalEcoembes, Contenedor, RegistroEstadoContenedor, PlantaReciclaje, Asignacion, NivelLlenado
+ ├── configuracion -> InicializadorDatos, ConfiguracionOpenApi, ConfiguracionHttp
+ └── excepcion     -> Excepciones de negocio/externas y ManejadorGlobalExcepciones (@RestControllerAdvice)
 ```
 
-- **Patrón Fachada (`com.ecoembes.fachada.EcoembesController`):** único punto de entrada REST del servidor bajo el prefijo `/api` que centraliza las operaciones y delega en la capa de servicios. Los nombres de sus métodos coinciden exactamente con los del diseño del API y los diagramas UML de clases y de secuencia.
-- **Patrón Servicio de Aplicación (`com.ecoembes.servicio.*`):** encapsula la lógica de negocio, validaciones, cálculo de niveles de llenado y vaciado de contenedores según la fecha de asignación (`ServicioAutenticacion`, `ServicioContenedores`, `ServicioPlantas` y `ServicioAsignaciones`).
-- **Patrón Objeto de Transferencia de Datos y Ensamblador (`com.ecoembes.dto.*` y `com.ecoembes.ensamblador.EnsambladorDTO`):** desacopla las entidades del dominio de las peticiones y respuestas JSON expuestas por el API REST.
-- **Patrón Gestión de Estado (`com.ecoembes.estado.EstadoServidor`):** mantiene en memoria un mapa concurrente (`ConcurrentHashMap<String, PersonalEcoembes>`) con los tokens activos (generados a partir de la marca de tiempo en milisegundos del inicio de sesión) y el empleado autenticado.
-- **Patrón Pasarela (`com.ecoembes.externo.PasarelaPlanta` y `RegistroPasarelasPlanta`):** abstrae y desacopla la comunicación con las plantas de reciclaje externas (`PasarelaPlasSB` y `PasarelaContSocket`) para garantizar la extensibilidad del sistema.
+### 2.2. Patrones Implementados
+
+- **Patrón Fachada (`com.ecoembes.fachada.EcoembesController`):** único punto de entrada REST bajo `/api` que valida tokens y delega en los servicios de aplicación.
+- **Patrón Servicio de Aplicación (`com.ecoembes.servicio.*`):** encapsula toda la lógica de negocio y validaciones (`ServicioAutenticacion`, `ServicioContenedores`, `ServicioPlantas` y `ServicioAsignaciones`). Tanto `ServicioPlantas` como `ServicioAsignaciones` son **completamente agnósticos** al tipo concreto de servicio externo de cada planta, interactuando únicamente con `FactoriaPasarelasPlanta` y la interfaz `PasarelaPlanta`.
+- **Patrón DAO (`com.ecoembes.dao.*` y `com.plassb.dao.*`):** interfaces sobre Spring Data `JpaRepository` que persisten entidades `@Entity` en bases de datos **H2 en disco** (`PersonalDAO`, `ContenedorDAO`, `PlantaDAO`, `AsignacionDAO` en Ecoembes; `CapacidadDiariaDAO` y `NotificacionAsignacionDAO` en PlasSB).
+- **Patrón Gestión de Estado (`com.ecoembes.estado.EstadoServidor`):** mantiene en memoria un `ConcurrentHashMap<String, PersonalEcoembes>` con los tokens activos (timestamp en milisegundos) para reducir accesos a la base de datos.
+- **Patrón Service Gateway (`com.ecoembes.externo.PasarelaPlanta`):** interfaz común (`consultarCapacidad` y `notificarAsignacion`) implementada por:
+  - `PasarelaPlasSB`: cliente HTTP REST mediante `RestTemplate` contra `servidor-plassb`, traduciendo códigos HTTP `400`/`404`/fallos de red a excepciones de dominio (`ExcepcionPeticionInvalida`, `ExcepcionNoEncontrado`, `ExcepcionServicioExterno`).
+  - `PasarelaContSocket`: cliente Socket TCP con timeout de `5000` ms y codificación `UTF-8` contra `servidor-contsocket`.
+- **Patrón Factoría (`com.ecoembes.externo.FactoriaPasarelasPlanta`):** concentra **de forma exclusiva** la estructura `switch` que instancia la pasarela concreta según el identificador de planta (`PLASSB` o `CONTSOCKET`), leyendo los hosts y puertos desde `application.properties` (`plantas.plassb.host`, `plantas.plassb.port`, `plantas.contsocket.host`, `plantas.contsocket.port`).
+- **Patrón DTO y Ensamblador (`com.ecoembes.dto.*` y `EnsambladorDTO`):** desacopla las entidades JPA de las respuestas y peticiones JSON del API REST.
+
+### 2.3. Decisiones Clave de Dominio y Persistencia
+
+1. **Separación de capacidades externas:** en el Prototipo 2, `PlantaReciclaje` en Ecoembes únicamente guarda catálogo (`id`, `nombre`, `ubicacion`), eliminándose `CapacidadDiariaPlanta` del servidor central. La fuente de verdad de capacidades diarias reside en `servidor-plassb` (H2) y `servidor-contsocket` (memoria).
+2. **Histórico de contenedores en H2 y nivel de llenado:** `Contenedor` mantiene una relación `@OneToMany(cascade = CascadeType.ALL, orphanRemoval = true)` con `RegistroEstadoContenedor` (`UNIQUE(contenedor_id, fecha)`). `NivelLlenado` clasifica automáticamente la ocupación respecto a `capacidadInicial` en `VERDE` (`[0 %, 60 %)`), `NARANJA` (`[60 %, 90 %]`) y `ROJO` (`(90 %, 100 %]`).
+3. **Asignación atómica y vaciado según fecha (`POST /api/asignaciones`):** se valida que los contenedores existan, no estén repetidos ni asignados en esa fecha, que la fecha esté dentro de los próximos 10 días y que `toneladasEstimadas <= toneladasDisponibles` en la planta externa. Tras notificar a la planta (descontando capacidad remotamente), si la asignación es para hoy (`LocalDate.now()`), los contenedores se vacían a `0.0` t (`VERDE`); si es fecha futura, conservan su carga actual.
+4. **Inicialización idempotente (`WRITE_DELAY=0`):** tanto `InicializadorDatos` como `InicializadorDatosPlasSB` solo insertan datos semilla si las tablas están vacías, garantizando la persistencia en disco entre reinicios.
 
 ---
 
-## 3. Decisiones de Diseño y Reglas de Negocio
+## 3. Diseño Detallado de los APIs y Protocolo Externo
 
-1. **Ubicación, código postal y filtrado unificado en `GET /api/contenedores`**:
-   - Para dar soporte tanto al alta de contenedores con su dirección física como a la consulta del estado de los contenedores de una zona por código postal, la entidad `Contenedor` y el DTO `CrearContenedorDTO` incluyen ambos atributos: `direccion` y `codigoPostal`.
-   - En el API REST, `GET /api/contenedores` permite listar todos los contenedores (cuando se invoca únicamente con `token` mediante `obtenerContenedores`) o filtrar por zona y fecha pasando los parámetros de consulta `codigoPostal` y `fecha` (mediante `obtenerContenedoresPorZona`).
+### 3.1. API REST del Servidor Ecoembes (`http://localhost:8080/api`)
 
-2. **Cálculo del nivel de llenado (`NivelLlenado`) y fuente única de verdad en `Contenedor.historial`**:
-   - El enumerado `NivelLlenado` define los rangos porcentuales (`porcentajeMinimo` y `porcentajeMaximo`) y el método estático `calcularSegunPorcentaje(double)` respecto a la `capacidadInicial` en toneladas del contenedor:
-     - `VERDE`: `[0.0 %, 60.0 %)` (`0.0` a `60.0`) de ocupación.
-     - `NARANJA`: `[60.0 %, 90.0 %]` (`60.0` a `90.0`) de ocupación.
-     - `ROJO`: `(90.0 %, 100.0 %]` (`90.0` a `100.0`) de ocupación.
-   - Cuando el sensor *RecycloBin UltraEye* actualiza el estado diario de un contenedor (`PUT /api/contenedores/{id}/estado`), si no se indica el nivel de llenado explícitamente, el servidor lo calcula invocando `NivelLlenado.calcularSegunPorcentaje`.
-   - Cada actualización diaria mediante `PUT /api/contenedores/{id}/estado` guarda un registro fechado (`RegistroEstadoContenedor`) en `Contenedor.historial` para la fecha del día (`LocalDate.now()`) de forma idempotente. Para evitar redundancias de estado, `Contenedor` no almacena campos separados para la lectura actual: `getToneladasActuales()` y `getNivelLlenado()` se obtienen directamente desde `obtenerUltimoEstado()` sobre `historial`, que alimenta igualmente la consulta de uso entre fechas (`GET /api/contenedores/{id}/uso`).
+- **Swagger UI:** `http://localhost:8080/swagger-ui/index.html`
+- **Consola H2:** `http://localhost:8080/h2-console` (`jdbc:h2:file:./data/ecoembesdb`, usuario `sa`, sin contraseña)
 
-3. **Unidad única en toneladas (`double`)**:
-   - Todo el modelo de dominio, los DTOs y las pasarelas externas trabajan directamente en **toneladas (`double`)**: la `capacidadInicial` de `Contenedor`, las `toneladas` de `RegistroEstadoContenedor` y la actualización de estado en `ActualizarEstadoDTO`.
-   - Al crear una asignación, `toneladasEstimadas` se calcula sumando directamente `Contenedor::getToneladasActuales`, habiéndose eliminado la conversión previa desde envases (`PESO_ENVASE_KG`) y el campo redundante `totalEnvases`.
-
-4. **Reducción de capacidad de la planta y vaciado según la fecha de asignación (`POST /api/asignaciones`)**:
-   - Cada planta de reciclaje (`PlasSB Ltd.` y `ContSocket Ltd.`) publica su capacidad diaria en toneladas para un horizonte de 10 días desde la fecha actual (`CapacidadDiariaPlanta`).
-   - Al ejecutar `POST /api/asignaciones`, el servicio valida que ningún contenedor de la lista esté ya asignado en esa fecha y que `toneladasEstimadas <= toneladasDisponibles` en la planta para la fecha solicitada.
-   - Al confirmarse la asignación y notificarse a la planta mediante su pasarela (`PasarelaPlanta.notificarAsignacion(fecha, totalContenedores, toneladasEstimadas)`), se descuenta automáticamente `toneladasEstimadas` de las `toneladasDisponibles` de esa planta para esa fecha (`PlantaReciclaje.reducirCapacidad`). Si una asignación posterior intenta superar la capacidad restante de ese día, el servidor devuelve el error `400 Petición inválida`.
-   - Además, el efecto sobre los contenedores depende de la fecha de asignación: si la asignación se realiza para el día actual (`LocalDate.now()`), los contenedores asignados se vacían inmediatamente (`Contenedor.vaciar(hoy)`, quedando registrados con `0.0` toneladas y nivel `VERDE`); si la fecha es futura, los contenedores no se vacían hoy y conservan su carga actual.
-
-5. **Auditoría de asignaciones**:
-   - Cada `Asignacion` registra tanto la `PlantaReciclaje` asignada como el objeto `PersonalEcoembes` obtenido a partir del token en `EstadoServidor`, exponiendo `emailPersonal` en `AsignacionDTO` para mantener la trazabilidad de quién realizó la asignación.
-
-6. **Comunicación desacoplada con plantas de reciclaje externas (`PasarelaPlanta`)**:
-   - En este primer prototipo no existen aún los servidores externos independientes, por lo que `PasarelaPlasSB` y `PasarelaContSocket` simulan la consulta y descuento de capacidad y el registro de notificaciones.
-   - Ambas clases implementan la interfaz común `PasarelaPlanta` (que centraliza la lógica común de búsqueda y descuento de capacidad mediante métodos `default` apoyados en `PlantaReciclaje.consultarCapacidadDisponible` y `PlantaReciclaje.reducirCapacidad`) y se registran dinámicamente en `RegistroPasarelasPlanta`. De esta manera, `ServicioPlantas` y `ServicioAsignaciones` no dependen de ninguna planta concreta.
-
-7. **Gestión de sesiones en memoria (`EstadoServidor`) y coherencia de nombres**:
-   - Al iniciar sesión (`POST /api/auth/login`), el servidor genera un token correspondiente a la marca de tiempo en milisegundos y lo asocia al objeto `PersonalEcoembes` dentro de `EstadoServidor`. Al cerrar sesión (`POST /api/auth/logout`), se elimina el token del mapa y cualquier petición posterior con ese token devuelve `401 No autorizado`.
-   - Todos los paquetes, clases, atributos, rutas del API REST y los diagramas UML están íntegramente en español, con nombres idénticos en las operaciones de `EcoembesController`, en esta documentación y en `docs/diagramas/`.
-
----
-
-## 4. Diseño Detallado del API REST (`EcoembesController`)
-
-Una vez iniciado el servidor, la aplicación escucha en el puerto `8080`:
-
-- **Interfaz Swagger UI:** http://localhost:8080/swagger-ui/index.html
-- **Especificación OpenAPI (JSON):** http://localhost:8080/v3/api-docs
-
-### Operaciones del API REST
-
-| Operación | HTTP | Ruta | Parámetros | Retorno | Códigos HTTP |
+| Operación | HTTP | Ruta | Parámetros / Cuerpo | Retorno | Códigos HTTP |
 |---|---|---|---|---|---|
-| `login` | `POST` | `/api/auth/login` | `LoginDTO (email, contrasena)` | `TokenDTO` | `200, 401` |
-| `logout` | `POST` | `/api/auth/logout` | `token` | Vacío | `204, 401` |
-| `crearContenedor` | `POST` | `/api/contenedores` | `token, CrearContenedorDTO (id, direccion, codigoPostal, capacidadInicial)` | `ContenedorDTO` | `201, 400, 401` |
-| `obtenerContenedores` | `GET` | `/api/contenedores` | `token` | `List<ContenedorDTO>` | `200, 401` |
-| `obtenerContenedoresPorZona` | `GET` | `/api/contenedores` | `token, codigoPostal, fecha` | `List<EstadoContenedorDTO>` | `200, 400, 401` |
-| `obtenerUsoContenedor` | `GET` | `/api/contenedores/{id}/uso` | `id, token, fechaInicio, fechaFin` | `List<EstadoContenedorDTO>` | `200, 400, 401, 404` |
-| `actualizarEstadoContenedor` | `PUT` | `/api/contenedores/{id}/estado` | `id, token, ActualizarEstadoDTO (toneladas, nivelLlenado)` | `EstadoContenedorDTO` | `200, 400, 401, 404` |
-| `obtenerPlantas` | `GET` | `/api/plantas` | `token` | `List<PlantaDTO>` | `200, 401` |
-| `obtenerCapacidadPlanta` | `GET` | `/api/plantas/{id}/capacidad` | `id, token, fecha` | `CapacidadPlantaDTO` | `200, 400, 401, 404` |
-| `crearAsignacion` | `POST` | `/api/asignaciones` | `token, CrearAsignacionDTO (idPlanta, idsContenedores, fecha)` | `AsignacionDTO` | `201, 400, 401, 404` |
+| `login` | `POST` | `/api/auth/login` | Body: `LoginDTO (email, contrasena)` | `TokenDTO` | `200`, `400`, `401` |
+| `logout` | `POST` | `/api/auth/logout` | Query: `token` | Vacío | `204`, `401` |
+| `crearContenedor` | `POST` | `/api/contenedores` | Query: `token`; Body: `CrearContenedorDTO` | `ContenedorDTO` | `201`, `400`, `401` |
+| `obtenerContenedores` | `GET` | `/api/contenedores` | Query: `token` | `List<ContenedorDTO>` | `200`, `401` |
+| `obtenerContenedoresPorZona` | `GET` | `/api/contenedores` | Query: `token, codigoPostal, fecha` | `List<EstadoContenedorDTO>` | `200`, `400`, `401` |
+| `obtenerUsoContenedor` | `GET` | `/api/contenedores/{id}/uso` | Path: `id`; Query: `token, fechaInicio, fechaFin` | `List<EstadoContenedorDTO>` | `200`, `400`, `401`, `404` |
+| `actualizarEstadoContenedor` | `PUT` | `/api/contenedores/{id}/estado` | Path: `id`; Query: `token`; Body: `ActualizarEstadoDTO` | `EstadoContenedorDTO` | `200`, `400`, `401`, `404` |
+| `obtenerPlantas` | `GET` | `/api/plantas` | Query: `token` | `List<PlantaDTO>` | `200`, `401` |
+| `obtenerCapacidadPlanta` | `GET` | `/api/plantas/{id}/capacidad` | Path: `id`; Query: `token, fecha` | `CapacidadPlantaDTO` | `200`, `400`, `401`, `404`, `503` |
+| `crearAsignacion` | `POST` | `/api/asignaciones` | Query: `token`; Body: `CrearAsignacionDTO` | `AsignacionDTO` | `201`, `400`, `401`, `404`, `503` |
 
-> **Nota de autenticación:** Todas las operaciones salvo `POST /api/auth/login` requieren pasar un `token` activo como parámetro de consulta (`?token=...`).
+> **Autenticación y Errores:** todas las operaciones salvo `POST /api/auth/login` requieren `?token=...`. Todos los errores devuelven un `ErrorDTO` uniforme (`fechaHora`, `estado`, `error`, `mensaje`, `ruta`), incluyendo `503 Service Unavailable` si algún servicio externo está inaccesible.
 
----
+### 3.2. API REST del Servicio Externo PlasSB (`http://localhost:8081/api/plassb`)
 
-## 5. Diagramas UML
+- **Tecnología:** Spring Boot 3.3.5 + JPA + H2 en disco (`jdbc:h2:file:./data/plassbdb`).
+- **Swagger UI:** `http://localhost:8081/swagger-ui/index.html`
 
-### 5.1. Diagrama de Clases UML
+| Operación | HTTP | Ruta | Parámetros / Cuerpo | Retorno | Códigos HTTP |
+|---|---|---|---|---|---|
+| `consultarCapacidad` | `GET` | `/api/plassb/capacidad` | Query: `fecha` (`yyyy-MM-dd`) | `CapacidadPlasSBDTO` | `200`, `400` |
+| `listarCapacidades` | `GET` | `/api/plassb/capacidades` | Ninguno | `List<CapacidadPlasSBDTO>` | `200` |
+| `registrarAsignacion` | `POST` | `/api/plassb/asignaciones` | Body: `NotificacionAsignacionDTO (fecha, totalContenedores, toneladasEstimadas)` | `ConfirmacionAsignacionDTO` | `201`, `400` |
+| `listarNotificaciones` | `GET` | `/api/plassb/asignaciones` | Ninguno | `List<ConfirmacionAsignacionDTO>` | `200` |
 
-![Diagrama de Clases del Servidor Ecoembes (Prototipo 1)](docs/diagramas/com.jpg)
+- **Ejemplo `GET /api/plassb/capacidad?fecha=2026-12-02` (`200 OK`):**
+  ```json
+  {
+    "fecha": "2026-12-02",
+    "toneladasMaximas": 1.5,
+    "toneladasDisponibles": 1.4275
+  }
+  ```
+- **Ejemplo `POST /api/plassb/asignaciones` (`201 Created`):**
+  - Petición: `{"fecha": "2026-12-02", "totalContenedores": 2, "toneladasEstimadas": 0.0725}`
+  - Respuesta: `{"idNotificacion": 1, "fecha": "2026-12-02", "totalContenedores": 2, "toneladasEstimadas": 0.0725, "toneladasDisponiblesRestantes": 1.4275, "fechaRecepcion": "2026-12-02T19:54:29.91362"}`
+  - Error `400 Bad Request` (`ErrorDTO`): cuando la fecha no tiene registro en H2 o `toneladasEstimadas > toneladasDisponibles`.
 
-### 5.2. Diagramas de Secuencia UML
+### 3.3. Protocolo Socket TCP del Servicio Externo ContSocket (`localhost:9090`)
 
-#### 1. Inicio de sesión (`login`)
-![Diagrama de Secuencia: login](docs/diagramas/secuencia_01_login.jpg)
+- **Tecnología:** `ServerSocket` multihilo en Java 17 con almacenamiento concurrente en memoria (`ConcurrentHashMap` + `CopyOnWriteArrayList`), puerto configurable en `config.properties` (`contsocket.port=9090`).
+- **Formato:** mensajes textuales orientados a línea (`\n`), codificación `UTF-8`, separador `;` y decimales en `Locale.US` (punto decimal `.`).
 
-#### 2. Cierre de sesión (`logout`)
-![Diagrama de Secuencia: logout](docs/diagramas/secuencia_02_logout.jpg)
-
-#### 3. Creación de contenedor (`crearContenedor`)
-![Diagrama de Secuencia: crearContenedor](docs/diagramas/secuencia_03_crearContenedor.jpg)
-
-#### 4. Listado de contenedores (`obtenerContenedores`)
-![Diagrama de Secuencia: obtenerContenedores](docs/diagramas/secuencia_04_obtenerContenedores.jpg)
-
-#### 5. Consulta de contenedores por zona y fecha (`obtenerContenedoresPorZona`)
-![Diagrama de Secuencia: obtenerContenedoresPorZona](docs/diagramas/secuencia_05_obtenerContenedoresPorZona.jpg)
-
-#### 6. Histórico de uso de un contenedor (`obtenerUsoContenedor`)
-![Diagrama de Secuencia: obtenerUsoContenedor](docs/diagramas/secuencia_06_obtenerUsoContenedor.jpg)
-
-#### 7. Actualización de estado del contenedor (`actualizarEstadoContenedor`)
-![Diagrama de Secuencia: actualizarEstadoContenedor](docs/diagramas/secuencia_07_actualizarEstadoContenedor.jpg)
-
-#### 8. Listado de plantas de reciclaje (`obtenerPlantas`)
-![Diagrama de Secuencia: obtenerPlantas](docs/diagramas/secuencia_08_obtenerPlantas.jpg)
-
-#### 9. Consulta de capacidad disponible de planta (`obtenerCapacidadPlanta`)
-![Diagrama de Secuencia: obtenerCapacidadPlanta](docs/diagramas/secuencia_09_obtenerCapacidadPlanta.jpg)
-
-#### 10. Asignación de contenedores a planta (`crearAsignacion`)
-![Diagrama de Secuencia: crearAsignacion](docs/diagramas/secuencia_10_crearAsignacion.jpg)
-
----
-
-## 6. Requisitos Previos, Instalación, Configuración y Ejecución
-
-### Requisitos previos
-
-- **Kit de Desarrollo de Java (JDK):** versión **17**, **21 LTS** o **25** (el proyecto está configurado en `build.gradle` con compatibilidad de código Java 17).
-- **Gradle:** no requiere instalación manual; el repositorio incluye el envoltorio de Gradle (`gradlew` y `gradlew.bat`, versión 9.1.0).
-- **Entorno de desarrollo (opcional):** Eclipse IDE (con el complemento de integración Gradle Buildship), IntelliJ IDEA o VS Code.
-
-### Opción A: Descarga, conexión con GitHub y configuración en Eclipse IDE
-
-#### Paso 1. Obtener el proyecto (desde GitHub o archivo ZIP)
-
-- **Opción 1 — Conectar y clonar directamente desde GitHub en Eclipse:**
-  1. En Eclipse, abre **File → Import... → Git → Projects from Git**.
-  2. Selecciona **Clone URI** y pulsa **Next**.
-  3. En **URI**, introduce:
-     ```text
-     https://github.com/Fernius07/Ecoembes.git
-     ```
-     *(Si vas a subir cambios como colaborador del repositorio, introduce tu usuario de GitHub y tu token de acceso personal en el apartado de autenticación).*
-  4. Pulsa **Next**, asegúrate de que la rama **`main`** está marcada, elige la carpeta local de destino y finaliza el clonado.
-
-- **Opción 2 — Clonar por consola o descomprimir el ZIP de entrega:**
-  - Si prefieres usar Git por terminal:
-    ```bash
-    git clone https://github.com/Fernius07/Ecoembes.git
-    ```
-  - Si dispones del archivo `.zip` de la entrega, descomprímelo en cualquier carpeta local de tu equipo.
-
-#### Paso 2. Importar y configurar como Proyecto Gradle en Eclipse
-
-1. En Eclipse, ve a **File → Import... → Gradle → Existing Gradle Project** y pulsa **Next**.
-2. En **Project root directory**, haz clic en **Browse...** y selecciona la carpeta raíz del proyecto (`Ecoembes`). Pulsa **Next**.
-3. En **Import Options**, mantén las opciones por defecto (**Gradle wrapper**) y pulsa **Finish**. Eclipse descargará las dependencias de Spring Boot y sincronizará el proyecto usando el JDK configurado.
-   - *(Nota importante sobre el JDK en Eclipse)*: Si en **Window → Preferences → Java → Installed JREs** tienes marcado por defecto el JRE interno de Eclipse (`jre (default)` de `.p2\pool\plugins`), marca en su lugar tu JDK instalado (`jdk-17`, `jdk-21` o `jdk-25`) y pulsa **Apply and Close**.
-4. *(Opcional)* Si en cualquier momento deseas recargar dependencias, haz clic derecho sobre el proyecto y selecciona **Gradle → Refresh Gradle Project**.
-
-#### Paso 3. Ejecutar el servidor con Spring Boot y los tests desde Eclipse
-
-- **Arrancar el Servidor Ecoembes con Spring Boot:**
-  - **Desde *Gradle Tasks*:** abre **Window → Show View → Other... → Gradle → Gradle Tasks**, despliega la carpeta del proyecto → **`application`** y haz doble clic en **`bootRun`**.
-  - **Desde Spring Tools:** clic derecho sobre la carpeta raíz del proyecto y **Run As → Spring Boot App**.
-  - En la pestaña **Console** aparecerá el arranque en el puerto `8080` y el mensaje `Datos iniciales del Servidor Ecoembes cargados en memoria.`
-- **Ejecutar las pruebas unitarias:**
-  - Desde **Gradle Tasks → verification → `test`** (doble clic), o clic derecho sobre el proyecto → **Run As → JUnit Test**.
-
-### Opción B: Ejecución desde línea de comandos (Terminal)
-
-1. Clonar el repositorio (o situarse en la carpeta del proyecto):
-   ```bash
-   git clone https://github.com/Fernius07/Ecoembes.git
-   cd Ecoembes
-   ```
-2. Compilar el proyecto y ejecutar las pruebas unitarias (JUnit 5):
-   ```bash
-   # En Windows (PowerShell / CMD):
-   .\gradlew.bat build
-
-   # En Linux / macOS:
-   ./gradlew build
-   ```
-3. Iniciar el Servidor Ecoembes:
-   ```bash
-   # En Windows:
-   .\gradlew.bat bootRun
-
-   # En Linux / macOS:
-   ./gradlew bootRun
-   ```
-
----
-
-## 7. Datos de Prueba Precargados (`InicializadorDatos`)
-
-Al arrancar el servidor se cargan automáticamente en memoria los siguientes datos para facilitar las pruebas en Swagger UI:
-
-### 7.1. Credenciales del Personal de Ecoembes
-
-| ID | Nombre | Correo (`email`) | Contraseña (`contrasena`) |
+| Operación | Petición (Cliente → Servidor) | Respuesta OK | Respuestas Error |
 |---|---|---|---|
-| `EMP-01` | **Ian Anaya Abascal** | `ian.anaya@ecoembes.com` | `ecoembes123` |
-| `EMP-02` | **Xabier Diaz Garcia** | `xabier.diaz@ecoembes.com` | `ecoembes123` |
-| `EMP-03` | **Iker Diaz Lazaro** | `iker.diaz@ecoembes.com` | `ecoembes123` |
-| `EMP-04` | **Iñigo Fernandez Garcia** | `inigo.fernandez@ecoembes.com` | `ecoembes123` |
+| Consultar capacidad | `CONSULTAR_CAPACIDAD;<YYYY-MM-DD>` | `OK;<toneladasDisponibles>` | `ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
+| Notificar asignación | `NOTIFICAR_ASIGNACION;<YYYY-MM-DD>;<totalContenedores>;<toneladasEstimadas>` | `OK;<toneladasDisponiblesRestantes>` | `ERROR;CAPACIDAD_INSUFICIENTE;<detalle>`<br>`ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
 
-### 7.2. Contenedores en Bilbao (con histórico de los últimos 8 días)
-
-| ID | Dirección | Código Postal | Capacidad Inicial (t) | Toneladas Actuales (t) | Nivel de Llenado |
-|---|---|---|---|---|---|
-| `CONT-001` | Plaza Circular 1, Abando | `48001` | `0.10` | `0.0325` | `VERDE` |
-| `CONT-002` | Calle Buenos Aires 12, Abando | `48001` | `0.10` | `0.0725` | `NARANJA` |
-| `CONT-003` | Alameda Mazarredo 24, Abando | `48001` | `0.10` | `0.0960` | `ROJO` |
-| `CONT-004` | Calle Hurtado de Amézaga 18 | `48002` | `0.125` | `0.0400` | `VERDE` |
-| `CONT-005` | Calle Autonomía 10, Indautxu | `48002` | `0.125` | `0.0925` | `NARANJA` |
-| `CONT-006` | Calle San Francisco 32, Bilbao La Vieja | `48003` | `0.09` | `0.0260` | `VERDE` |
-| `CONT-007` | Plaza Corazón de María 5 | `48003` | `0.09` | `0.0855` | `ROJO` |
-| `CONT-008` | Calle Santutxu 40, Santutxu | `48004` | `0.11` | `0.0450` | `VERDE` |
-| `CONT-009` | Avenida Zumalacárregui 65, Begoña | `48004` | `0.11` | `0.0825` | `NARANJA` |
-
-### 7.3. Plantas de Reciclaje (horizonte de 10 días desde la fecha actual)
-
-| ID Planta | Nombre | Ubicación | Capacidad Diaria Habitual | Escenario de Capacidad Reducida (para pruebas de error `400`) |
-|---|---|---|---|---|
-| `PLASSB` | **PlasSB Ltd.** | Polígono Industrial Asua-Erandio, Bizkaia | `1,50 t` | Día `hoy + 1`: `0,02 t` |
-| `CONTSOCKET` | **ContSocket Ltd.** | Parque Tecnológico de Zamudio, Bizkaia | `2,00 t` | Día `hoy`: `0,04 t` |
+- **Ejemplos de intercambio:**
+  - `CONSULTAR_CAPACIDAD;2026-12-03` → `OK;2.00000`
+  - `NOTIFICAR_ASIGNACION;2026-12-03;1;0.07250` → `OK;1.92750`
+  - `NOTIFICAR_ASIGNACION;2026-12-02;1;0.09600` (solo hay `0.04` t) → `ERROR;CAPACIDAD_INSUFICIENTE;Capacidad disponible insuficiente en ContSocket Ltd. para el día 2026-12-02: se necesitan 0.0960 t y solo hay 0.0400 t disponibles`
 
 ---
 
-## 8. Validación del Prototipo 1 en Swagger UI
+## 4. Diagramas UML
 
-Resumen de las pruebas realizadas desde la interfaz de Swagger UI (`http://localhost:8080/swagger-ui/index.html`) para comprobar todas las operaciones del Servidor Ecoembes:
+### 4.1. Diagramas de Clases
 
-| # | Operación | Datos de entrada | Resultado esperado | Resultado obtenido | Captura |
+#### Servidor Ecoembes (`com.ecoembes`)
+![Diagrama de Clases - Servidor Ecoembes](docs/diagramas/ecoembes.png)
+
+#### Servicio Externo PlasSB (`com.plassb`)
+![Diagrama de Clases - Servidor PlasSB](docs/diagramas/plassb.png)
+
+#### Servicio Externo ContSocket (`com.contsocket`)
+![Diagrama de Clases - Servidor ContSocket](docs/diagramas/consocket.png)
+
+### 4.2. Diagrama de Secuencia Detallado: Consulta de Capacidad de las Plantas de Reciclaje
+![Diagrama de Secuencia - Consulta de Capacidad de Plantas](docs/diagramas/Consulta%20Capacidad%20Plantas.png)
+
+---
+
+## 5. Instalación, Ejecución y Datos de Prueba
+
+### 5.1. Requisitos e Importación en Eclipse (o terminal)
+- **Java JDK 17** o **JDK 21** (nota: si en el sistema `JAVA_HOME` apunta a JDK 27, configurar JDK 21 en **Window > Preferences > Gradle > Java home** antes de hacer **Gradle > Refresh Gradle Project**, ya que Gradle 9.1 soporta hasta Java 25).
+- Importar cada una de las 3 carpetas (`servidor-contsocket`, `servidor-plassb`, `servidor-ecoembes`) en Eclipse mediante **File > Import... > Gradle > Existing Gradle Project**.
+
+### 5.2. Orden de Arranque de los 3 Servidores
+
+1. **Servidor ContSocket (`9090`):**
+   - Eclipse: clic derecho en `ContSocketApplication.java` > **Run As > Java Application**.
+   - Terminal: `cd servidor-contsocket && .\gradlew.bat run`
+2. **Servidor PlasSB (`8081`):**
+   - Eclipse: desde **Boot Dashboard** (Spring Tools) o `PlasSBApplication.java` > **Run As > Spring Boot App**.
+   - Terminal: `cd servidor-plassb && .\gradlew.bat bootRun`
+3. **Servidor Ecoembes (`8080`):**
+   - Eclipse: desde **Boot Dashboard** o `EcoembesApplication.java` > **Run As > Spring Boot App**.
+   - Terminal: `cd servidor-ecoembes && .\gradlew.bat bootRun`
+
+### 5.3. Pruebas Unitarias y de Integración (`clean test`)
+```powershell
+cd servidor-contsocket && .\gradlew.bat clean test
+cd ..\servidor-plassb && .\gradlew.bat clean test
+cd ..\servidor-ecoembes && .\gradlew.bat clean test
+```
+Los 3 proyectos compilan con `-Xlint:all` y **0 warnings**.
+
+### 5.4. Datos Semilla Precargados
+
+- **Personal (`personal_ecoembes`):** `ian.anaya@ecoembes.com`, `xabier.diaz@ecoembes.com`, `iker.diaz@ecoembes.com`, `inigo.fernandez@ecoembes.com` (contraseña para todos: `ecoembes123`).
+- **Contenedores (`contenedores`):** `CONT-001` a `CONT-009` en códigos postales `48001`–`48004` con histórico de 8 días.
+- **Plantas (`plantas_reciclaje` + servicios externos, horizonte 10 días):**
+  - `PLASSB`: `1,50 t` diarias (día `hoy + 1`: `0,02 t` para pruebas de error `400`).
+  - `CONTSOCKET`: `2,00 t` diarias (día `hoy`: `0,04 t` para pruebas de error `400`).
+
+---
+
+## 6. Validación del Prototipo 2 en Swagger UI
+
+| # | Servidor | Operación | Entrada principal | HTTP | Captura |
 |---|---|---|---|---|---|
-| 01 | `POST /api/auth/login` | `email: ian.anaya@ecoembes.com`, `contrasena: ecoembes123` | `200 OK` con token de sesión | `200 OK` | `docs/capturas/01_login_ok.png` |
-| 02 | `POST /api/auth/login` | Contraseña incorrecta | `401 No autorizado` | `401 No autorizado` | `docs/capturas/02_login_error_401.png` |
-| 03 | `GET /api/contenedores` | `token` activo (sin filtros opcionales) | `200 OK` con la lista de contenedores | `200 OK` (9 contenedores) | `docs/capturas/03_get_containers_ok.png` |
-| 04 | `GET /api/contenedores` (por zona) | `codigoPostal=48001`, `fecha=2026-11-16` | `200 OK` con estados de la zona `48001` | `200 OK` (3 contenedores) | `docs/capturas/04_get_containers_zone_ok.png` |
-| 05 | `POST /api/contenedores` | Alta de `CONT-010` en CP `48009` | `201 Creado` | `201 Creado` | `docs/capturas/05_create_container_ok.png` |
-| 06 | `POST /api/contenedores` | Intento de alta con ID repetido `CONT-001` | `400 Petición inválida` | `400 Petición inválida` | `docs/capturas/06_create_container_duplicado_400.png` |
-| 07 | `GET /api/contenedores/{id}/uso` | `id=CONT-001`, del `2026-11-09` al `2026-11-16` | `200 OK` con historial entre fechas | `200 OK` | `docs/capturas/07_get_container_usage_ok.png` |
-| 08 | `GET /api/contenedores/{id}/uso` | Fechas invertidas (`fechaInicio > fechaFin`) | `400 Petición inválida` | `400 Petición inválida` | `docs/capturas/08_get_container_usage_fechas_invalidas_400.png` |
-| 09 | `PUT /api/contenedores/{id}/estado` | `id=CONT-010`, `toneladas=0.08` | `200 OK` con cálculo de nivel `NARANJA` y registro en el histórico del día | `200 OK` | `docs/capturas/09_update_container_status_ok.png` |
-| 10 | `GET /api/plantas` | `token` activo | `200 OK` con `PlasSB Ltd.` y `ContSocket Ltd.` | `200 OK` | `docs/capturas/10_get_plants_ok.png` |
-| 11 | `GET /api/plantas/{id}/capacidad` | `id=PLASSB`, `fecha=2026-11-16` | `200 OK` con toneladas disponibles | `200 OK` (`1.5 t`) | `docs/capturas/11_get_plant_capacity_ok.png` |
-| 12 | `POST /api/asignaciones` | `PLASSB`, `["CONT-001", "CONT-004"]`, `2026-11-16` | `201 Creado` con datos de auditoría, cálculo de toneladas y descuento de capacidad en la planta | `201 Creado` (`ASIG-001`) | `docs/capturas/12_create_assignment_ok.png` |
-| 13 | `POST /api/asignaciones` | `PLASSB`, `["CONT-003"]`, `2026-11-17` (capacidad `0.02 t`) | `400 Petición inválida` por falta de capacidad disponible en la planta | `400 Petición inválida` | `docs/capturas/13_create_assignment_capacidad_excedida_400.png` |
-| 14 | `POST /api/auth/logout` | `token` activo | `204 Sin contenido` | `204 Sin contenido` | `docs/capturas/14_logout_ok.png` |
-| 15 | `GET /api/plantas` | Llamada con el token tras cerrar sesión | `401 No autorizado` | `401 No autorizado` | `docs/capturas/15_llamada_tras_logout_401.png` |
+| 01 | Ecoembes | `POST /api/auth/login` | `ian.anaya@ecoembes.com` / `ecoembes123` | `200` | `docs/capturas/01_login_ok.png` |
+| 02 | Ecoembes | `POST /api/auth/login` | Contraseña incorrecta | `401` | `docs/capturas/02_login_error_401.png` |
+| 03 | Ecoembes | `GET /api/contenedores` | Solo `token` | `200` | `docs/capturas/03_get_contenedores_ok.png` |
+| 04 | Ecoembes | `GET /api/contenedores` | `codigoPostal=48001`, `fecha=2026-12-02` | `200` | `docs/capturas/04_get_contenedores_zona_ok.png` |
+| 05 | Ecoembes | `POST /api/contenedores` | `CONT-010`, CP `48009`, `0.125 t` | `201` | `docs/capturas/05_create_contenedor_ok.png` |
+| 06 | Ecoembes | `POST /api/contenedores` | `CONT-001` duplicado | `400` | `docs/capturas/06_create_contenedor_duplicado_400.png` |
+| 07 | Ecoembes | `GET /api/contenedores/{id}/uso` | `CONT-001`, `2026-11-25` a `2026-12-02` | `200` | `docs/capturas/07_get_uso_contenedor_ok.png` |
+| 08 | Ecoembes | `GET /api/contenedores/{id}/uso` | Fechas invertidas (`fechaInicio > fechaFin`) | `400` | `docs/capturas/08_get_uso_contenedor_fechas_invalidas_400.png` |
+| 09 | Ecoembes | `PUT /api/contenedores/{id}/estado` | `CONT-010`, `0.08 t` → `NARANJA` | `200` | `docs/capturas/09_update_estado_contenedor_ok.png` |
+| 10 | Ecoembes | `GET /api/plantas` | `token` | `200` | `docs/capturas/10_get_plantas_ok.png` |
+| 11 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `PLASSB`, `2026-12-02` (`1.5 t`) | `200` | `docs/capturas/11_get_capacidad_plassb_ok.png` |
+| 12 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `CONTSOCKET`, `2026-12-03` (`2.0 t`) | `200` | `docs/capturas/12_get_capacidad_contsocket_ok.png` |
+| 13 | Ecoembes | `POST /api/asignaciones` | `PLASSB`, `["CONT-006"]`, `2026-12-04` (`ASIG-003`) | `201` | `docs/capturas/13_create_asignacion_plassb_ok.png` |
+| 14 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `PLASSB`, `2026-12-02` tras `ASIG-001` (`1.4275 t`) | `200` | `docs/capturas/14_get_capacidad_plassb_tras_asignacion_ok.png` |
+| 15 | Ecoembes | `POST /api/asignaciones` | `CONTSOCKET`, `["CONT-002"]`, `2026-12-03` (`ASIG-002`) | `201` | `docs/capturas/15_create_asignacion_contsocket_ok.png` |
+| 16 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `CONTSOCKET`, `2026-12-03` tras `ASIG-002` (`1.9275 t`) | `200` | `docs/capturas/16_get_capacidad_contsocket_tras_asignacion_ok.png` |
+| 17 | Ecoembes | `POST /api/asignaciones` | `PLASSB`, `["CONT-003"]`, `2026-12-03` (`0.0960 > 0.0200`) | `400` | `docs/capturas/17_create_asignacion_plassb_capacidad_excedida_400.png` |
+| 18 | Ecoembes | `POST /api/asignaciones` | `CONTSOCKET`, `["CONT-003"]`, `2026-12-02` (`0.0960 > 0.0400`) | `400` | `docs/capturas/18_create_asignacion_contsocket_capacidad_excedida_400.png` |
+| 19 | Ecoembes | `POST /api/auth/logout` | `token` activo | `204` | `docs/capturas/19_logout_ok.png` |
+| 20 | Ecoembes | `GET /api/plantas` | `token` tras `logout` | `401` | `docs/capturas/20_llamada_tras_logout_401.png` |
+| 21 | PlasSB | `GET /api/plassb/capacidad` | `fecha=2026-12-02` (`1.4275 t`) | `200` | `docs/capturas/21_plassb_get_capacidad_ok.png` |
+| 22 | PlasSB | `GET /api/plassb/asignaciones` | Notificación persistida en H2 (`id=1`) | `200` | `docs/capturas/22_plassb_get_asignaciones_ok.png` |
+| 23 | PlasSB | `GET /api/plassb/capacidades` | Listado completo (10 días) | `200` | `docs/capturas/23_plassb_get_capacidades_ok.png` |
 
 ### Evidencias de Validación (Capturas Swagger UI)
 
-#### Captura 1: Inicio de sesión correcto (`200 OK`)
-![Captura 1: Inicio de sesión correcto (200 OK)](docs/capturas/01_login_ok.png)
+#### Captura 01: Login correcto (`200 OK`)
+![01 Login OK](docs/capturas/01_login_ok.png)
 
-#### Captura 2: Inicio de sesión con contraseña incorrecta (`401 No autorizado`)
-![Captura 2: Inicio de sesión con contraseña incorrecta (401 No autorizado)](docs/capturas/02_login_error_401.png)
+#### Captura 02: Login con contraseña incorrecta (`401 Unauthorized`)
+![02 Login Error 401](docs/capturas/02_login_error_401.png)
 
-#### Captura 3: Consulta general de contenedores sin filtros (`200 OK`)
-![Captura 3: Consulta general de contenedores sin filtros (200 OK)](docs/capturas/03_get_containers_ok.png)
+#### Captura 03: Listado general de contenedores (`200 OK`)
+![03 Listar contenedores](docs/capturas/03_get_contenedores_ok.png)
 
-#### Captura 4: Consulta de contenedores filtrando por zona y fecha (`200 OK`)
-![Captura 4: Consulta de contenedores filtrando por zona y fecha (200 OK)](docs/capturas/04_get_containers_zone_ok.png)
+#### Captura 04: Contenedores filtrados por zona y fecha (`200 OK`)
+![04 Contenedores por zona](docs/capturas/04_get_contenedores_zona_ok.png)
 
-#### Captura 5: Creación de un nuevo contenedor (`201 Creado`)
-![Captura 5: Creación de un nuevo contenedor (201 Creado)](docs/capturas/05_create_container_ok.png)
+#### Captura 05: Creación de nuevo contenedor `CONT-010` (`201 Created`)
+![05 Crear contenedor](docs/capturas/05_create_contenedor_ok.png)
 
-#### Captura 6: Error al crear un contenedor con identificador duplicado (`400 Petición inválida`)
-![Captura 6: Error al crear un contenedor con identificador duplicado (400 Petición inválida)](docs/capturas/06_create_container_duplicado_400.png)
+#### Captura 06: Error al crear contenedor duplicado (`400 Bad Request`)
+![06 Error contenedor duplicado](docs/capturas/06_create_contenedor_duplicado_400.png)
 
-#### Captura 7: Consulta del histórico de uso de un contenedor entre fechas (`200 OK`)
-![Captura 7: Consulta del histórico de uso de un contenedor entre fechas (200 OK)](docs/capturas/07_get_container_usage_ok.png)
+#### Captura 07: Consulta del histórico de uso entre fechas (`200 OK`)
+![07 Uso contenedor OK](docs/capturas/07_get_uso_contenedor_ok.png)
 
-#### Captura 8: Consulta de uso con rango de fechas inválido (`400 Petición inválida`)
-![Captura 8: Consulta de uso con rango de fechas inválido (400 Petición inválida)](docs/capturas/08_get_container_usage_fechas_invalidas_400.png)
+#### Captura 08: Consulta de uso con fechas invertidas (`400 Bad Request`)
+![08 Uso contenedor fechas inválidas](docs/capturas/08_get_uso_contenedor_fechas_invalidas_400.png)
 
-#### Captura 9: Actualización diaria del sensor del contenedor con registro en el histórico (`200 OK`)
-![Captura 9: Actualización diaria del sensor del contenedor con registro en el histórico (200 OK)](docs/capturas/09_update_container_status_ok.png)
+#### Captura 09: Actualización diaria del estado del contenedor (`200 OK`)
+![09 Actualizar estado contenedor](docs/capturas/09_update_estado_contenedor_ok.png)
 
 #### Captura 10: Listado de plantas de reciclaje (`200 OK`)
-![Captura 10: Listado de plantas de reciclaje (200 OK)](docs/capturas/10_get_plants_ok.png)
+![10 Listar plantas](docs/capturas/10_get_plantas_ok.png)
 
-#### Captura 11: Consulta de capacidad disponible de una planta (`200 OK`)
-![Captura 11: Consulta de capacidad disponible de una planta (200 OK)](docs/capturas/11_get_plant_capacity_ok.png)
+#### Captura 11: Capacidad disponible en PlasSB vía REST (`200 OK`)
+![11 Capacidad PlasSB](docs/capturas/11_get_capacidad_plassb_ok.png)
 
-#### Captura 12: Asignación válida de contenedores a una planta y descuento de capacidad (`201 Creado`)
-![Captura 12: Asignación válida de contenedores a una planta y descuento de capacidad (201 Creado)](docs/capturas/12_create_assignment_ok.png)
+#### Captura 12: Capacidad disponible en ContSocket vía Socket TCP (`200 OK`)
+![12 Capacidad ContSocket](docs/capturas/12_get_capacidad_contsocket_ok.png)
 
-#### Captura 13: Error por capacidad disponible insuficiente en la planta (`400 Petición inválida`)
-![Captura 13: Error por capacidad disponible insuficiente en la planta (400 Petición inválida)](docs/capturas/13_create_assignment_capacidad_excedida_400.png)
+#### Captura 13: Asignación válida en PlasSB (`201 Created`)
+![13 Asignación PlasSB OK](docs/capturas/13_create_asignacion_plassb_ok.png)
 
-#### Captura 14: Cierre de sesión (`204 Sin contenido`)
-![Captura 14: Cierre de sesión (204 Sin contenido)](docs/capturas/14_logout_ok.png)
+#### Captura 14: Reducción de capacidad verificada en PlasSB (`200 OK`)
+![14 Capacidad PlasSB tras asignación](docs/capturas/14_get_capacidad_plassb_tras_asignacion_ok.png)
 
-#### Captura 15: Petición rechazada tras cerrar sesión (`401 No autorizado`)
-![Captura 15: Petición rechazada tras cerrar sesión (401 No autorizado)](docs/capturas/15_llamada_tras_logout_401.png)
+#### Captura 15: Asignación válida en ContSocket (`201 Created`)
+![15 Asignación ContSocket OK](docs/capturas/15_create_asignacion_contsocket_ok.png)
+
+#### Captura 16: Reducción de capacidad verificada en ContSocket (`200 OK`)
+![16 Capacidad ContSocket tras asignación](docs/capturas/16_get_capacidad_contsocket_tras_asignacion_ok.png)
+
+#### Captura 17: Error de capacidad insuficiente en PlasSB (`400 Bad Request`)
+![17 Error capacidad PlasSB](docs/capturas/17_create_asignacion_plassb_capacidad_excedida_400.png)
+
+#### Captura 18: Error de capacidad insuficiente en ContSocket (`400 Bad Request`)
+![18 Error capacidad ContSocket](docs/capturas/18_create_asignacion_contsocket_capacidad_excedida_400.png)
+
+#### Captura 19: Cierre de sesión (`204 No Content`)
+![19 Logout OK](docs/capturas/19_logout_ok.png)
+
+#### Captura 20: Petición rechazada tras cerrar sesión (`401 Unauthorized`)
+![20 Llamada tras logout 401](docs/capturas/20_llamada_tras_logout_401.png)
+
+#### Captura 21: Consulta directa de capacidad en Swagger de PlasSB (`200 OK`)
+![21 PlasSB capacidad](docs/capturas/21_plassb_get_capacidad_ok.png)
+
+#### Captura 22: Notificación persistida en H2 de PlasSB (`200 OK`)
+![22 PlasSB asignaciones](docs/capturas/22_plassb_get_asignaciones_ok.png)
+
+#### Captura 23: Listado de capacidades persistidas en PlasSB (`200 OK`)
+![23 PlasSB capacidades](docs/capturas/23_plassb_get_capacidades_ok.png)
 
 ---
 
-## 9. Reflexión acerca del uso de IA Generativa
+## 7. Reflexión acerca del Uso de IA Generativa
 
 - **Asignatura:** Diseño de Software (Universidad de Deusto)
 - **Equipo:** `DS-05`
-- **Referencia:** https://www.petraai.org
+- **Recurso de referencia:** https://www.petraai.org
 
-### 9.1. Herramientas y tareas concretas
+### 7.1. Herramientas y tareas concretas
 
-| Herramienta | Tarea concreta en la que se ha utilizado |
+| Herramienta | Tareas concretas en el Prototipo 2 |
 |---|---|
-| ChatGPT | Apoyo en el diseño e implementación del API REST, generación de parte del código Java con Spring Boot y resolución de dudas relacionadas con la estructura de los controladores, servicios y DTO. También se ha utilizado para consultar la configuración de Swagger y documentar los endpoints. |
-| Claude | Generación y revisión de fragmentos de código Java, especialmente relacionados con la lógica de los servicios y la organización de las clases. También se ha utilizado para contrastar las soluciones y respuestas obtenidas mediante ChatGPT, buscando posibles errores y alternativas de implementación. |
-| ChatGPT y Claude | Comparación de las propuestas de ambas herramientas para comprobar si las soluciones planteadas eran coherentes con los requisitos del proyecto, los patrones de diseño utilizados y la arquitectura del Servidor Ecoembes. |
+| **Antigravity / Gemini (asistente en el entorno de desarrollo)** | Análisis comparativo entre Prototipo 1 y requisitos del Prototipo 2; estructuración de los 3 proyectos Gradle independientes; migración del modelo de dominio a JPA + H2 (`@Entity` y DAOs `JpaRepository`); implementación de `PasarelaPlasSB`, `PasarelaContSocket` y `FactoriaPasarelasPlanta`; generación de tests JUnit 5 y verificación end-to-end contra Swagger UI. |
+| **ChatGPT / Claude (contraste de diseño)** | Revisión de alternativas de protocolo textual para Sockets TCP (`ContSocket`) y contraste de decisiones sobre desacoplamiento entre *AppService*, *Service Gateway* y *Factory*. |
 
-### 9.2. Aportaciones positivas
+### 7.2. Aportaciones positivas
 
-- **ChatGPT:** Nos ha permitido agilizar el desarrollo del proyecto mediante la generación de fragmentos de código y la resolución de dudas puntuales sobre Java y Spring Boot. También nos ha ayudado a comprender mejor determinados conceptos relacionados con la implementación de los controladores REST, los servicios y la documentación mediante Swagger.
-- **Claude:** Nos ha aportado una segunda perspectiva sobre las soluciones propuestas, permitiéndonos contrastar el código generado por ChatGPT y valorar diferentes formas de implementar determinadas funcionalidades. Esto nos ha resultado especialmente útil para revisar la organización de las clases y la lógica de las operaciones del servidor.
-- **Uso combinado de ambas herramientas:** Una de las principales ventajas ha sido poder comparar las respuestas de ChatGPT y Claude. De esta manera, no hemos dependido exclusivamente de una única herramienta, sino que hemos podido analizar distintas propuestas, detectar posibles inconsistencias y elegir aquellas soluciones que mejor se adaptaban a nuestro proyecto.
+- **Agilidad en la arquitectura multi-proyecto y migración a JPA:** permitió levantar rápidamente los 3 proyectos con configuración homogénea (`Java 17`, `-Xlint:all`, H2 en disco y Swagger UI), reduciendo tiempo en código repetitivo de DAOs, DTOs y manejadores globales de excepciones.
+- **Refuerzo de la separación de responsabilidades:** facilitó limpiar `PlantaReciclaje` para trasladar las capacidades diarias a los servicios externos reales y verificar que `ServicioPlantas` y `ServicioAsignaciones` permanecen completamente agnósticos al protocolo externo.
+- **Detección temprana de fallos y pruebas automatizadas:** ayudó a detectar avisos del compilador (`this-escape` en `Contenedor`) y a probar sistemáticamente los 23 escenarios reales en Swagger UI y persistencia tras reinicio.
 
-En general, ambas herramientas nos han permitido ahorrar tiempo en determinadas tareas y avanzar con mayor facilidad en aspectos técnicos que nos generaban dudas. No obstante, el desarrollo no se ha basado únicamente en la IA, ya que hemos tenido que analizar, adaptar y comprobar las propuestas para integrarlas correctamente en nuestra implementación.
+### 7.3. Aspectos críticos
 
-### 9.3. Aspectos críticos
+- **Antigravity / Gemini:** en ocasiones la IA tiende a proponer configuraciones o automatismos no pedidos (por ejemplo, mantener registros en memoria o añadir dependencias extra) si no se supervisan estrictamente las reglas del checklist del enunciado. Asimismo, en JPA/Hibernate, copiar la lógica en memoria de `Contenedor.historial` habría provocado conflictos de unicidad en el `flush()` si el equipo no hubiera revisado el ciclo de vida de las entidades (`managed` vs `detached` en `PersonalEcoembes` y actualización *in-place*).
+- **ChatGPT / Claude:** en protocolos por Sockets TCP las propuestas iniciales suelen omitir detalles críticos de entorno como `Locale.US` para los decimales (en Windows en español el punto/coma decimal rompe el parseo), timeouts de socket o cierres abruptos de H2 (`WRITE_DELAY=0`). Además, ninguna herramienta genera directamente archivos binarios de Visual Paradigm, por lo que el equipo tuvo que ejecutar *Instant Reverse* y validar los diagramas UML manualmente.
 
-- **ChatGPT:** En algunas ocasiones, el código generado no se ajustaba completamente a la estructura de nuestro proyecto o a los requisitos específicos del enunciado. Esto nos ha obligado a revisar y modificar las propuestas, ya que incorporar directamente el código podía provocar incompatibilidades entre clases o problemas en la lógica de negocio.
-- **Claude:** Aunque nos ha servido para contrastar información y código, sus respuestas tampoco han sido siempre completamente precisas. En ocasiones proponía soluciones diferentes a las que ya teníamos implementadas, por lo que era necesario analizar cuál encajaba mejor con nuestra arquitectura y comprobar que no introdujera errores.
-- **Uso combinado de ambas herramientas:** Un aspecto que consideramos importante es que obtener una misma respuesta de dos herramientas diferentes no garantiza que sea correcta. Por ello, hemos tenido que mantener una actitud crítica y no aceptar automáticamente sus propuestas. También somos conscientes de que utilizar código generado por IA sin comprenderlo completamente podría perjudicar nuestro aprendizaje y dificultar la detección de errores posteriores.
+### 7.4. Motivaciones
 
-Además, hemos comprobado que ninguna de las herramientas conoce por completo el contexto de nuestro proyecto, por lo que ha sido necesario proporcionarles información y revisar que sus respuestas fueran coherentes con los diagramas UML, los patrones de diseño y las funcionalidades solicitadas.
-
-### 9.4. Motivaciones
-
-La principal motivación para recurrir a ChatGPT y Claude ha sido facilitar determinadas tareas del desarrollo y disponer de herramientas adicionales para resolver dudas técnicas.
-
-Al trabajar con Java, Spring Boot y Gradle, nos hemos encontrado con aspectos de implementación que requerían consultas y explicaciones adicionales. Por ello, hemos utilizado estas herramientas para obtener orientación, generar algunos fragmentos de código y comprender mejor cómo desarrollar determinadas funcionalidades.
-
-Otra motivación importante ha sido contrastar la información entre ambas herramientas. Consideramos que consultar diferentes perspectivas nos permite tener una visión más amplia de los problemas y evitar aceptar una solución sin haber valorado otras alternativas.
-
-También hemos recurrido a ellas para agilizar tareas que podían resultar repetitivas y dedicar más tiempo al análisis de los requisitos, al diseño de la arquitectura y a la comprobación del funcionamiento del servidor mediante Swagger.
-
-En cualquier caso, nuestra intención no ha sido delegar todo el proyecto en la Inteligencia Artificial. Hemos participado activamente en el diseño, la toma de decisiones, la adaptación del código y la validación de las funcionalidades implementadas. Consideramos que la IA debe ser una herramienta de apoyo y no un sustituto de nuestro propio trabajo y aprendizaje.
+Recurrimos a estas herramientas para acelerar la creación del esqueleto de los 3 proyectos, contrastar alternativas de diseño distribuido (REST + Sockets + JPA/H2) y automatizar baterías de prueba exhaustivas. De este modo, el equipo pudo centrar el esfuerzo en comprender y validar los patrones DAO, *Service Gateway* y *Factory*, asegurar la coherencia entre código y diagramas UML en Visual Paradigm y comprobar la persistencia real del sistema completo.
