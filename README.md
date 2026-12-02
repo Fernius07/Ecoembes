@@ -7,302 +7,234 @@ Sistema distribuido para la gestión inteligente del reciclaje de envases desarr
 
 ---
 
-## 1. Descripción del Proyecto y Alcance del Prototipo 2
+## 1. Descripción del Proyecto
 
-El sistema **Ecoembes** da soporte a la gestión de contenedores de recogida selectiva equipados con sensores **RecycloBin UltraEye** (que transmiten diariamente las toneladas estimadas y el nivel de llenado) y a la asignación de dichos contenedores a plantas de reciclaje externas (**PlasSB Ltd.** y **ContSocket Ltd.**), las cuales publican su capacidad disponible en toneladas con 10 días de antelación.
+**Ecoembes** gestiona el ciclo completo de recogida selectiva de envases: desde los contenedores equipados con sensores **RecycloBin UltraEye** (que informan diariamente de las toneladas acumuladas y su nivel de llenado) hasta la asignación de contenedores a plantas de reciclaje externas (**PlasSB Ltd.** y **ContSocket Ltd.**), cada una con su propia tecnología y su propia capacidad diaria disponible con 10 días de antelación.
 
-En este **Prototipo 2** se evoluciona el Prototipo 1 dividiendo la solución en **3 proyectos Gradle independientes**, incorporando **persistencia real en base de datos H2 en disco** y **comunicación real con los dos servicios externos**:
+En este **Prototipo 2**, el sistema se organiza en **3 proyectos Gradle independientes** que se comunican entre sí en tiempo real:
 
-| Proyecto | Tecnología | Puerto | Persistencia |
-|---|---|---|---|
-| [`servidor-ecoembes`](servidor-ecoembes/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8080` | H2 en disco (`./data/ecoembesdb`) + sesiones en memoria |
-| [`servidor-plassb`](servidor-plassb/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8081` | H2 en disco (`./data/plassbdb`) |
-| [`servidor-contsocket`](servidor-contsocket/) | Java 17 (`ServerSocket` TCP multihilo) | `9090` | En memoria (`ConcurrentHashMap` + lista concurrente) |
+| Proyecto | Tecnología | Puerto | Persistencia | Función principal |
+|---|---|---|---|---|
+| [`servidor-ecoembes`](servidor-ecoembes/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8080` | H2 en disco (`./data/ecoembesdb`) + sesiones en memoria | Servidor central: autenticación, contenedores, histórico, auditoría y asignaciones a plantas. |
+| [`servidor-plassb`](servidor-plassb/) | Spring Boot 3.3.5 + Spring Data JPA + Swagger UI | `8081` | H2 en disco (`./data/plassbdb`) | Servicio externo de la planta **PlasSB Ltd.** expuesto mediante API REST. |
+| [`servidor-contsocket`](servidor-contsocket/) | Java 21 (`ServerSocket` TCP multihilo) | `9090` | En memoria (`ConcurrentHashMap` + lista concurrente) | Servicio externo de la planta **ContSocket Ltd.** mediante protocolo textual por Sockets TCP. |
 
----
-
-## 2. Arquitectura y Patrones de Diseño Aplicados
-
-### 2.1. Organización de Paquetes del Servidor Ecoembes (`com.ecoembes`)
-
-```text
-com.ecoembes
- ├── fachada       -> EcoembesController (Patrón Fachada REST)
- ├── servicio      -> ServicioAutenticacion, ServicioContenedores, ServicioPlantas, ServicioAsignaciones (Patrón Servicio de Aplicación)
- ├── dto           -> Records DTO de entrada/salida y ErrorDTO (Patrón DTO)
- ├── ensamblador   -> EnsambladorDTO (Patrón Ensamblador)
- ├── estado        -> EstadoServidor (Patrón Gestión de Estado: sesiones/tokens en memoria)
- ├── externo       -> PasarelaPlanta, PasarelaPlasSB, PasarelaContSocket, FactoriaPasarelasPlanta (Patrones Service Gateway y Factoría)
- ├── dao           -> PersonalDAO, ContenedorDAO, PlantaDAO, AsignacionDAO (Patrón DAO sobre JpaRepository)
- ├── dominio       -> PersonalEcoembes, Contenedor, RegistroEstadoContenedor, PlantaReciclaje, Asignacion, NivelLlenado
- ├── configuracion -> InicializadorDatos, ConfiguracionOpenApi, ConfiguracionHttp
- └── excepcion     -> Excepciones de negocio/externas y ManejadorGlobalExcepciones (@RestControllerAdvice)
-```
-
-### 2.2. Patrones Implementados
-
-- **Patrón Fachada (`com.ecoembes.fachada.EcoembesController`):** único punto de entrada REST bajo `/api` que valida tokens y delega en los servicios de aplicación.
-- **Patrón Servicio de Aplicación (`com.ecoembes.servicio.*`):** encapsula toda la lógica de negocio y validaciones (`ServicioAutenticacion`, `ServicioContenedores`, `ServicioPlantas` y `ServicioAsignaciones`). Tanto `ServicioPlantas` como `ServicioAsignaciones` son **completamente agnósticos** al tipo concreto de servicio externo de cada planta, interactuando únicamente con `FactoriaPasarelasPlanta` y la interfaz `PasarelaPlanta`.
-- **Patrón DAO (`com.ecoembes.dao.*` y `com.plassb.dao.*`):** interfaces sobre Spring Data `JpaRepository` que persisten entidades `@Entity` en bases de datos **H2 en disco** (`PersonalDAO`, `ContenedorDAO`, `PlantaDAO`, `AsignacionDAO` en Ecoembes; `CapacidadDiariaDAO` y `NotificacionAsignacionDAO` en PlasSB).
-- **Patrón Gestión de Estado (`com.ecoembes.estado.EstadoServidor`):** mantiene en memoria un `ConcurrentHashMap<String, PersonalEcoembes>` con los tokens activos (timestamp en milisegundos) para reducir accesos a la base de datos.
-- **Patrón Service Gateway (`com.ecoembes.externo.PasarelaPlanta`):** interfaz común (`consultarCapacidad` y `notificarAsignacion`) implementada por:
-  - `PasarelaPlasSB`: cliente HTTP REST mediante `RestTemplate` contra `servidor-plassb`, traduciendo códigos HTTP `400`/`404`/fallos de red a excepciones de dominio (`ExcepcionPeticionInvalida`, `ExcepcionNoEncontrado`, `ExcepcionServicioExterno`).
-  - `PasarelaContSocket`: cliente Socket TCP con timeout de `5000` ms y codificación `UTF-8` contra `servidor-contsocket`.
-- **Patrón Factoría (`com.ecoembes.externo.FactoriaPasarelasPlanta`):** concentra **de forma exclusiva** la estructura `switch` que instancia la pasarela concreta según el identificador de planta (`PLASSB` o `CONTSOCKET`), leyendo los hosts y puertos desde `application.properties` (`plantas.plassb.host`, `plantas.plassb.port`, `plantas.contsocket.host`, `plantas.contsocket.port`).
-- **Patrón DTO y Ensamblador (`com.ecoembes.dto.*` y `EnsambladorDTO`):** desacopla las entidades JPA de las respuestas y peticiones JSON del API REST.
-
-### 2.3. Decisiones Clave de Dominio y Persistencia
-
-1. **Separación de capacidades externas:** en el Prototipo 2, `PlantaReciclaje` en Ecoembes únicamente guarda catálogo (`id`, `nombre`, `ubicacion`), eliminándose `CapacidadDiariaPlanta` del servidor central. La fuente de verdad de capacidades diarias reside en `servidor-plassb` (H2) y `servidor-contsocket` (memoria).
-2. **Histórico de contenedores en H2 y nivel de llenado:** `Contenedor` mantiene una relación `@OneToMany(cascade = CascadeType.ALL, orphanRemoval = true)` con `RegistroEstadoContenedor` (`UNIQUE(contenedor_id, fecha)`). `NivelLlenado` clasifica automáticamente la ocupación respecto a `capacidadInicial` en `VERDE` (`[0 %, 60 %)`), `NARANJA` (`[60 %, 90 %]`) y `ROJO` (`(90 %, 100 %]`).
-3. **Asignación atómica y vaciado según fecha (`POST /api/asignaciones`):** se valida que los contenedores existan, no estén repetidos ni asignados en esa fecha, que la fecha esté dentro de los próximos 10 días y que `toneladasEstimadas <= toneladasDisponibles` en la planta externa. Tras notificar a la planta (descontando capacidad remotamente), si la asignación es para hoy (`LocalDate.now()`), los contenedores se vacían a `0.0` t (`VERDE`); si es fecha futura, conservan su carga actual.
-4. **Inicialización idempotente (`WRITE_DELAY=0`):** tanto `InicializadorDatos` como `InicializadorDatosPlasSB` solo insertan datos semilla si las tablas están vacías, garantizando la persistencia en disco entre reinicios.
+### Arquitectura y Patrones Aplicados en `servidor-ecoembes`
+- **Patrón Fachada (`com.ecoembes.fachada.EcoembesController`):** único punto de entrada REST bajo `/api`.
+- **Patrón Servicio de Aplicación (`com.ecoembes.servicio.*`):** encapsula la lógica de negocio (`ServicioAutenticacion`, `ServicioContenedores`, `ServicioPlantas`, `ServicioAsignaciones`). Los servicios son **agnósticos** al protocolo de cada planta externa.
+- **Patrón DAO (`com.ecoembes.dao.*` y `com.plassb.dao.*`):** interfaces sobre Spring Data `JpaRepository` para persistir entidades en bases de datos **H2 en disco** sin perder datos al reiniciar.
+- **Patrón Gestión de Estado (`com.ecoembes.estado.EstadoServidor`):** mantiene los tokens de sesión activos en memoria (`ConcurrentHashMap`) para evitar accesos repetidos a base de datos.
+- **Patrón Service Gateway (`com.ecoembes.externo.PasarelaPlanta`):** interfaz común implementada por `PasarelaPlasSB` (cliente REST con `RestTemplate`) y `PasarelaContSocket` (cliente TCP Socket).
+- **Patrón Factoría (`com.ecoembes.externo.FactoriaPasarelasPlanta`):** concentra el único `switch` de selección de pasarela y lee los hosts y puertos desde `servidor-ecoembes/src/main/resources/application.properties`.
+- **Patrón DTO y Ensamblador (`com.ecoembes.dto.*`, `EnsambladorDTO`):** desacopla las entidades JPA del contrato JSON del API.
 
 ---
 
-## 3. Diseño Detallado de los APIs y Protocolo Externo
+## 2. Qué se Necesita (Requisitos Previos)
 
-### 3.1. API REST del Servidor Ecoembes (`http://localhost:8080/api`)
+Antes de descargar e importar el proyecto, asegúrate de contar con lo siguiente:
 
-- **Swagger UI:** `http://localhost:8080/swagger-ui/index.html`
-- **Consola H2:** `http://localhost:8080/h2-console` (`jdbc:h2:file:./data/ecoembesdb`, usuario `sa`, sin contraseña)
+1. **Java JDK 21 o JDK 25** (Eclipse Adoptium / Temurin o equivalente).
+   - Los 3 proyectos están configurados con `JavaVersion.VERSION_21` (`options.release = 21`) y **Gradle Wrapper 9.1.0**, por lo que compilan y se ejecutan correctamente tanto con **JDK 21** como con **JDK 25**.
+   - **Importante:** Gradle 9.1.0 **no soporta JDK 27 o superior** (provoca el error `Unsupported class file major version 71`). Si tienes instalado JDK 27+, configura JDK 21 o 25 siguiendo la sección siguiente.
+2. **Eclipse IDE** (recomendado con **Spring Tools / STS** y **Buildship Gradle**, incluidos en *Eclipse IDE for Enterprise Java and Web Developers* o instalables desde *Eclipse Marketplace*).
+   - *(Opcional)* Si prefieres ejecutarlo todo desde terminal, no necesitas Eclipse: basta con el propio wrapper `gradlew.bat` / `./gradlew` incluido en cada proyecto.
+3. **Puertos libres en local:** `8080` (`servidor-ecoembes`), `8081` (`servidor-plassb`) y `9090` (`servidor-contsocket`).
+   - Si tenías arrancado el **Prototipo 1** en el puerto `8080`, páralo antes de iniciar `servidor-ecoembes`.
+4. **Navegador web** para probar la interfaz **Swagger UI** y consultar las consolas de **H2**.
+5. **Conexión a Internet la primera vez** que compiles o sincronices Gradle, para descargar las dependencias de Maven Central.
 
-| Operación | HTTP | Ruta | Parámetros / Cuerpo | Retorno | Códigos HTTP |
-|---|---|---|---|---|---|
-| `login` | `POST` | `/api/auth/login` | Body: `LoginDTO (email, contrasena)` | `TokenDTO` | `200`, `400`, `401` |
-| `logout` | `POST` | `/api/auth/logout` | Query: `token` | Vacío | `204`, `401` |
-| `crearContenedor` | `POST` | `/api/contenedores` | Query: `token`; Body: `CrearContenedorDTO` | `ContenedorDTO` | `201`, `400`, `401` |
-| `obtenerContenedores` | `GET` | `/api/contenedores` | Query: `token` | `List<ContenedorDTO>` | `200`, `401` |
-| `obtenerContenedoresPorZona` | `GET` | `/api/contenedores` | Query: `token, codigoPostal, fecha` | `List<EstadoContenedorDTO>` | `200`, `400`, `401` |
-| `obtenerUsoContenedor` | `GET` | `/api/contenedores/{id}/uso` | Path: `id`; Query: `token, fechaInicio, fechaFin` | `List<EstadoContenedorDTO>` | `200`, `400`, `401`, `404` |
-| `actualizarEstadoContenedor` | `PUT` | `/api/contenedores/{id}/estado` | Path: `id`; Query: `token`; Body: `ActualizarEstadoDTO` | `EstadoContenedorDTO` | `200`, `400`, `401`, `404` |
-| `obtenerPlantas` | `GET` | `/api/plantas` | Query: `token` | `List<PlantaDTO>` | `200`, `401` |
-| `obtenerCapacidadPlanta` | `GET` | `/api/plantas/{id}/capacidad` | Path: `id`; Query: `token, fecha` | `CapacidadPlantaDTO` | `200`, `400`, `401`, `404`, `503` |
-| `crearAsignacion` | `POST` | `/api/asignaciones` | Query: `token`; Body: `CrearAsignacionDTO` | `AsignacionDTO` | `201`, `400`, `401`, `404`, `503` |
+---
 
-> **Autenticación y Errores:** todas las operaciones salvo `POST /api/auth/login` requieren `?token=...`. Todos los errores devuelven un `ErrorDTO` uniforme (`fechaHora`, `estado`, `error`, `mensaje`, `ruta`), incluyendo `503 Service Unavailable` si algún servicio externo está inaccesible.
+## 3. Cómo Configurar el JDK (21 o 25)
 
-### 3.2. API REST del Servicio Externo PlasSB (`http://localhost:8081/api/plassb`)
+### 3.1. En el Sistema Operativo (para terminal y herramientas externas)
 
-- **Tecnología:** Spring Boot 3.3.5 + JPA + H2 en disco (`jdbc:h2:file:./data/plassbdb`).
-- **Swagger UI:** `http://localhost:8081/swagger-ui/index.html`
-
-| Operación | HTTP | Ruta | Parámetros / Cuerpo | Retorno | Códigos HTTP |
-|---|---|---|---|---|---|
-| `consultarCapacidad` | `GET` | `/api/plassb/capacidad` | Query: `fecha` (`yyyy-MM-dd`) | `CapacidadPlasSBDTO` | `200`, `400` |
-| `listarCapacidades` | `GET` | `/api/plassb/capacidades` | Ninguno | `List<CapacidadPlasSBDTO>` | `200` |
-| `registrarAsignacion` | `POST` | `/api/plassb/asignaciones` | Body: `NotificacionAsignacionDTO (fecha, totalContenedores, toneladasEstimadas)` | `ConfirmacionAsignacionDTO` | `201`, `400` |
-| `listarNotificaciones` | `GET` | `/api/plassb/asignaciones` | Ninguno | `List<ConfirmacionAsignacionDTO>` | `200` |
-
-- **Ejemplo `GET /api/plassb/capacidad?fecha=2026-12-02` (`200 OK`):**
-  ```json
-  {
-    "fecha": "2026-12-02",
-    "toneladasMaximas": 1.5,
-    "toneladasDisponibles": 1.4275
-  }
+- **Windows (PowerShell):**
+  Comprueba qué versión está activa ejecutando `java -version`. Si no es 21 ni 25, apunta `JAVA_HOME` a tu carpeta del JDK 21 o 25 (por ejemplo en la sesión actual o en *Variables de entorno del sistema*):
+  ```powershell
+  # Ejemplo temporal en la sesión actual de PowerShell:
+  $env:JAVA_HOME = "C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot"
+  $env:Path = "$env:JAVA_HOME\bin;$env:Path"
+  java -version
   ```
-- **Ejemplo `POST /api/plassb/asignaciones` (`201 Created`):**
-  - Petición: `{"fecha": "2026-12-02", "totalContenedores": 2, "toneladasEstimadas": 0.0725}`
-  - Respuesta: `{"idNotificacion": 1, "fecha": "2026-12-02", "totalContenedores": 2, "toneladasEstimadas": 0.0725, "toneladasDisponiblesRestantes": 1.4275, "fechaRecepcion": "2026-12-02T19:54:29.91362"}`
-  - Error `400 Bad Request` (`ErrorDTO`): cuando la fecha no tiene registro en H2 o `toneladasEstimadas > toneladasDisponibles`.
+- **macOS / Linux:**
+  ```bash
+  export JAVA_HOME=/ruta/a/tu/jdk-21   # o jdk-25
+  export PATH="$JAVA_HOME/bin:$PATH"
+  java -version
+  ```
 
-### 3.3. Protocolo Socket TCP del Servicio Externo ContSocket (`localhost:9090`)
+### 3.2. En Eclipse (JRE instalado + Gradle / Buildship)
 
-- **Tecnología:** `ServerSocket` multihilo en Java 17 con almacenamiento concurrente en memoria (`ConcurrentHashMap` + `CopyOnWriteArrayList`), puerto configurable en `config.properties` (`contsocket.port=9090`).
-- **Formato:** mensajes textuales orientados a línea (`\n`), codificación `UTF-8`, separador `;` y decimales en `Locale.US` (punto decimal `.`).
+Aunque tu sistema tenga varias versiones de Java instaladas, Eclipse usa dos configuraciones independientes que conviene dejar apuntando al **JDK 21 o JDK 25**:
 
-| Operación | Petición (Cliente → Servidor) | Respuesta OK | Respuestas Error |
-|---|---|---|---|
-| Consultar capacidad | `CONSULTAR_CAPACIDAD;<YYYY-MM-DD>` | `OK;<toneladasDisponibles>` | `ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
-| Notificar asignación | `NOTIFICAR_ASIGNACION;<YYYY-MM-DD>;<totalContenedores>;<toneladasEstimadas>` | `OK;<toneladasDisponiblesRestantes>` | `ERROR;CAPACIDAD_INSUFICIENTE;<detalle>`<br>`ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
-
-- **Ejemplos de intercambio:**
-  - `CONSULTAR_CAPACIDAD;2026-12-03` → `OK;2.00000`
-  - `NOTIFICAR_ASIGNACION;2026-12-03;1;0.07250` → `OK;1.92750`
-  - `NOTIFICAR_ASIGNACION;2026-12-02;1;0.09600` (solo hay `0.04` t) → `ERROR;CAPACIDAD_INSUFICIENTE;Capacidad disponible insuficiente en ContSocket Ltd. para el día 2026-12-02: se necesitan 0.0960 t y solo hay 0.0400 t disponibles`
+1. **Configurar el JDK de compilación/ejecución en Eclipse:**
+   - Ve a **Window > Preferences > Java > Installed JREs**.
+   - Si no aparece tu JDK 21 o JDK 25, pulsa **Add... > Standard VM > Next**, selecciona la carpeta raíz del JDK en **JRE home** y pulsa **Finish**.
+   - **Marca la casilla** de tu **JDK 21 o 25** (no dejes marcado un JRE interno de Eclipse ni un JDK 27+) y pulsa **Apply**.
+2. **Configurar el JDK que usa Gradle (Buildship) en Eclipse:**
+   - En la misma ventana de preferencias, ve a **Gradle** (en el menú izquierdo).
+   - En **Java home**, selecciona o pega la ruta raíz de tu **JDK 21 o JDK 25** (por ejemplo: `C:\Program Files\Eclipse Adoptium\jdk-21.0.13.10002-hotspot`).
+   - Pulsa **Apply and Close**.
+   - *(Si en un proyecto concreto ya importado quieres forzarlo manualmente: clic derecho en el proyecto > **Properties > Gradle** > marca **Override workspace settings** > indica la ruta en **Java home** > **Apply and Close**)*.
 
 ---
 
-## 4. Diagramas UML
+## 4. Guía Paso a Paso: Descargar, Importar, Ejecutar y Probar
 
-### 4.1. Diagramas de Clases
+### Paso 1: Descargar el Proyecto
 
-#### Servidor Ecoembes (`com.ecoembes`)
+- **Opción A — Descarga directa en ZIP (recomendada para entrega/revisión rápida):**
+  1. En GitHub pulsa el botón verde **`<> Code`** > **`Download ZIP`**.
+  2. Descomprime el archivo en una carpeta local sin caracteres especiales en la ruta (por ejemplo `C:\Users\<tu_usuario>\Documents\Ecoembes-main`).
+- **Opción B — Clonar con Git:**
+  ```bash
+  git clone https://github.com/Fernius07/Ecoembes.git
+  ```
+  *(Nota para redes universitarias/corporativas en Windows: si `git clone` falla por certificado raíz no confiable, ejecuta `git -c http.sslBackend=openssl clone https://github.com/Fernius07/Ecoembes.git`).*
+
+Dentro de la carpeta descargada verás los 3 proyectos independientes: `servidor-contsocket`, `servidor-plassb` y `servidor-ecoembes`.
+
+---
+
+### Paso 2: Importar los 3 Proyectos en Eclipse
+
+Debes importar **cada una de las 3 carpetas como un proyecto Gradle independiente** (no la carpeta raíz padre):
+
+1. Abre Eclipse y ve a **File > Import... > Gradle > Existing Gradle Project > Next**.
+2. En **Project root directory**, pulsa **Browse...** y selecciona la carpeta `servidor-contsocket`. Pulsa **Finish**.
+3. Repite exactamente el mismo proceso para:
+   - `servidor-plassb`
+   - `servidor-ecoembes`
+4. Si tras importar algún proyecto aparece con una **X roja** o sin la **`J`** de proyecto Java:
+   - Revisa la sección **3.2** (que **Gradle > Java home** apunte a JDK 21 o 25).
+   - Selecciona los 3 proyectos en el *Package Explorer*, haz clic derecho > **Gradle > Refresh Gradle Project**.
+5. Una vez sincronizados, verás la **`J`** en los 3 proyectos y la etiqueta **`[boot]`** en `servidor-plassb` y `servidor-ecoembes`.
+
+---
+
+### Paso 3: Ejecutar los 3 Servidores (en Orden)
+
+Para que el sistema completo funcione, **los 3 servidores deben estar arrancados a la vez**. Conviene iniciar primero los dos servicios externos (`ContSocket` y `PlasSB`) y por último `Ecoembes`:
+
+#### Opción A — Desde Eclipse
+1. **`1º` `servidor-contsocket` (puerto TCP `9090`):**
+   - *Nota:* `servidor-contsocket` es una aplicación Java estándar con `ServerSocket` (no usa Spring Boot), por lo que **no aparece en Boot Dashboard**.
+   - En *Package Explorer*, despliega `servidor-contsocket > src/main/java > com.contsocket`.
+   - Haz clic derecho sobre `ContSocketApplication.java` > **Run As > Java Application**.
+   - Comprueba en la consola que aparece:
+     `[ContSocket Ltd.] Servidor TCP escuchando en el puerto 9090`
+2. **`2º` `servidor-plassb` (puerto HTTP `8081`):**
+   - En **Boot Dashboard** (*Window > Show View > Other... > Spring > Boot Dashboard*), despliega `local`, clic derecho en **`servidor-plassb`** > **(Re)start** (o clic derecho en `PlasSBApplication.java` > **Run As > Spring Boot App / Java Application**).
+   - Espera a ver en consola `Started PlasSBApplication` e `Inicialización de PlasSB completada`.
+3. **`3º` `servidor-ecoembes` (puerto HTTP `8080`):**
+   - En **Boot Dashboard**, clic derecho en **`servidor-ecoembes`** > **(Re)start** (o clic derecho en `EcoembesApplication.java` > **Run As > Spring Boot App / Java Application**).
+   - Espera a ver en consola `Started EcoembesApplication` e `Inicialización del Servidor Ecoembes completada`.
+
+> **Truco en Eclipse:** en la pestaña **Console**, usa el icono del monitor (**Display Selected Console**, arriba a la derecha) para alternar entre las 3 consolas y ver en directo cómo llegan las peticiones a `PlasSB` y `ContSocket`.
+
+#### Opción B — Desde Línea de Comandos (Terminal)
+Abre **3 terminales** (una por servidor) con `JAVA_HOME` apuntando a JDK 21 o 25:
+
+- **Terminal 1 (ContSocket):**
+  ```powershell
+  cd servidor-contsocket
+  .\gradlew.bat run          # En macOS/Linux: ./gradlew run
+  ```
+- **Terminal 2 (PlasSB):**
+  ```powershell
+  cd servidor-plassb
+  .\gradlew.bat bootRun      # En macOS/Linux: ./gradlew bootRun
+  ```
+- **Terminal 3 (Ecoembes):**
+  ```powershell
+  cd servidor-ecoembes
+  .\gradlew.bat bootRun      # En macOS/Linux: ./gradlew bootRun
+  ```
+
+---
+
+### Paso 4: Probar el Proyecto
+
+#### 4.1. Datos Precargados de Prueba
+Al arrancar por primera vez se cargan automáticamente los siguientes datos:
+
+- **Personal de Ecoembes (contraseña común: `ecoembes123`):**
+  - `ian.anaya@ecoembes.com`
+  - `xabier.diaz@ecoembes.com`
+  - `iker.diaz@ecoembes.com`
+  - `inigo.fernandez@ecoembes.com`
+- **Contenedores iniciales (`CONT-001` a `CONT-009`):** repartidos en códigos postales `48001`–`48004` (por ejemplo `CONT-001` = `0.0325 t` `VERDE`, `CONT-002` = `0.0725 t` `NARANJA`, `CONT-003` = `0.0960 t` `ROJO`, `CONT-004` = `0.0400 t` `VERDE`) con histórico de los últimos 8 días.
+- **Plantas de reciclaje (disponibilidad para hoy y los próximos 10 días):**
+  - `PLASSB` (*PlasSB Ltd.*): `1.50 t` diarias, excepto **mañana (`hoy + 1`)** que tiene **`0.02 t`** para poder probar errores `400` de capacidad insuficiente.
+  - `CONTSOCKET` (*ContSocket Ltd.*): `2.00 t` diarias, excepto **hoy** que tiene **`0.04 t`** para poder probar errores `400` de capacidad insuficiente.
+
+#### 4.2. Recorrido de Pruebas en Swagger UI
+
+1. Abre **Swagger UI de Ecoembes**: http://localhost:8080/swagger-ui/index.html
+2. **Login (`POST /api/auth/login`):**
+   - Envía `{"email": "ian.anaya@ecoembes.com", "contrasena": "ecoembes123"}` → obtendrás **`200 OK`** con un `token`. **Copia ese `token`**.
+   - Prueba también una contraseña incorrecta → **`401 Unauthorized`**.
+3. **Gestión de contenedores (pegando tu `token`):**
+   - `GET /api/contenedores` (sin `codigoPostal` ni `fecha`) → lista todos los contenedores (`200 OK`).
+   - `GET /api/contenedores` con `codigoPostal=48001` y `fecha=<hoy>` → filtra los de esa zona (`200 OK`).
+   - `POST /api/contenedores` → crea por ejemplo `CONT-010` (`201 Created`). Si repites `CONT-001` → **`400 Bad Request`**.
+   - `PUT /api/contenedores/CONT-010/estado` con `{"toneladas": 0.08, "nivelLlenado": null}` → calcula automáticamente `NARANJA` (`200 OK`).
+   - `GET /api/contenedores/CONT-001/uso` entre `<hace 7 días>` y `<hoy>` → devuelve los 8 registros históricos (`200 OK`). Si inviertes las fechas → **`400 Bad Request`**.
+4. **Consulta de plantas y capacidades reales (servicios externos):**
+   - `GET /api/plantas` → devuelve `PLASSB` y `CONTSOCKET` (`200 OK`).
+   - `GET /api/plantas/PLASSB/capacidad` con `fecha=<hoy>` → consulta por HTTP REST a `servidor-plassb` (`1.5 t`).
+   - `GET /api/plantas/CONTSOCKET/capacidad` con `fecha=<mañana>` → consulta por Socket TCP a `servidor-contsocket` (`2.0 t`).
+5. **Asignaciones a plantas y descuento real:**
+   - `POST /api/asignaciones` con `{"idPlanta": "PLASSB", "idsContenedores": ["CONT-001", "CONT-004"], "fecha": "<hoy>"}` → **`201 Created`**.
+     - Verifica con `GET /api/plantas/PLASSB/capacidad?fecha=<hoy>` que ha bajado a `1.4275 t`, y que `CONT-001` y `CONT-004` se han vaciado a `0.0 t` (`VERDE`) por ser asignación para hoy.
+   - `POST /api/asignaciones` con `{"idPlanta": "CONTSOCKET", "idsContenedores": ["CONT-002"], "fecha": "<mañana>"}` → **`201 Created`**.
+     - Verifica en la consola de `ContSocket` el mensaje de asignación recibida y que su capacidad para mañana bajó a `1.9275 t`.
+   - **Pruebas de capacidad insuficiente (`400 Bad Request`):**
+     - Intenta asignar `CONT-003` (`0.096 t`) a `PLASSB` para `<mañana>` (`0.02 t` disponibles) → **`400`**.
+     - Intenta asignar `CONT-003` a `CONTSOCKET` para `<hoy>` (`0.04 t` disponibles) → **`400`**.
+6. **Comprobación en Swagger UI de PlasSB:** http://localhost:8081/swagger-ui/index.html
+   - Ejecuta `GET /api/plassb/capacidades` y `GET /api/plassb/asignaciones` para ver las capacidades descontadas y las notificaciones persistidas en la base de datos H2 de PlasSB.
+7. **Logout (`POST /api/auth/logout`):**
+   - Cierra sesión con tu `token` → **`204 No Content`**. Cualquier llamada posterior con ese token devolverá **`401 Unauthorized`**.
+
+#### 4.3. Inspeccionar las Bases de Datos H2 y Probar la Persistencia tras Reinicio
+
+- **Consola H2 de Ecoembes:** http://localhost:8080/h2-console
+  - *JDBC URL:* `jdbc:h2:file:./data/ecoembesdb;WRITE_DELAY=0` | *User Name:* `sa` | *Password:* *(vacío)*
+- **Consola H2 de PlasSB:** http://localhost:8081/h2-console
+  - *JDBC URL:* `jdbc:h2:file:./data/plassbdb;WRITE_DELAY=0` | *User Name:* `sa` | *Password:* *(vacío)*
+- **Prueba de persistencia al reiniciar:** detén `servidor-ecoembes` y `servidor-plassb`, vuélvelos a arrancar, haz `login` de nuevo y comprueba que `CONT-010`, las asignaciones creadas y la capacidad reducida en `PLASSB` siguen intactas en disco (las bases se guardan en las carpetas `./data/` de cada proyecto; si alguna vez quieres resetear los datos de prueba desde cero, detén ambos servidores y borra sus carpetas `data/`).
+
+#### 4.4. Ejecutar los Tests Automatizados (JUnit 5)
+
+- **Desde Eclipse:** clic derecho sobre cada proyecto (`servidor-contsocket`, `servidor-plassb`, `servidor-ecoembes`) > **Run As > JUnit Test**.
+- **Desde terminal:**
+  ```powershell
+  cd servidor-contsocket && .\gradlew.bat clean test
+  cd ..\servidor-plassb && .\gradlew.bat clean test
+  cd ..\servidor-ecoembes && .\gradlew.bat clean test
+  ```
+
+---
+
+## 5. Diagramas UML
+
+### 5.1. Diagrama de Clases — Servidor Ecoembes (`com.ecoembes`)
 ![Diagrama de Clases - Servidor Ecoembes](docs/diagramas/ecoembes.png)
 
-#### Servicio Externo PlasSB (`com.plassb`)
+### 5.2. Diagrama de Clases — Servicio Externo PlasSB (`com.plassb`)
 ![Diagrama de Clases - Servidor PlasSB](docs/diagramas/plassb.png)
 
-#### Servicio Externo ContSocket (`com.contsocket`)
+### 5.3. Diagrama de Clases — Servicio Externo ContSocket (`com.contsocket`)
 ![Diagrama de Clases - Servidor ContSocket](docs/diagramas/consocket.png)
 
-### 4.2. Diagrama de Secuencia Detallado: Consulta de Capacidad de las Plantas de Reciclaje
+### 5.4. Diagrama de Secuencia Detallado — Consulta de la Capacidad de las Plantas de Reciclaje
 ![Diagrama de Secuencia - Consulta de Capacidad de Plantas](docs/diagramas/Consulta%20Capacidad%20Plantas.png)
 
 ---
 
-## 5. Instalación, Ejecución y Datos de Prueba
+## 6. Evidencias de Validación (`docs/capturas/`)
 
-### 5.1. Requisitos e Importación en Eclipse (o terminal)
-- **Java JDK 17** o **JDK 21** (nota: si en el sistema `JAVA_HOME` apunta a JDK 27, configurar JDK 21 en **Window > Preferences > Gradle > Java home** antes de hacer **Gradle > Refresh Gradle Project**, ya que Gradle 9.1 soporta hasta Java 25).
-- Importar cada una de las 3 carpetas (`servidor-contsocket`, `servidor-plassb`, `servidor-ecoembes`) en Eclipse mediante **File > Import... > Gradle > Existing Gradle Project**.
-
-### 5.2. Orden de Arranque de los 3 Servidores
-
-1. **Servidor ContSocket (`9090`):**
-   - Eclipse: clic derecho en `ContSocketApplication.java` > **Run As > Java Application**.
-   - Terminal: `cd servidor-contsocket && .\gradlew.bat run`
-2. **Servidor PlasSB (`8081`):**
-   - Eclipse: desde **Boot Dashboard** (Spring Tools) o `PlasSBApplication.java` > **Run As > Spring Boot App**.
-   - Terminal: `cd servidor-plassb && .\gradlew.bat bootRun`
-3. **Servidor Ecoembes (`8080`):**
-   - Eclipse: desde **Boot Dashboard** o `EcoembesApplication.java` > **Run As > Spring Boot App**.
-   - Terminal: `cd servidor-ecoembes && .\gradlew.bat bootRun`
-
-### 5.3. Pruebas Unitarias y de Integración (`clean test`)
-```powershell
-cd servidor-contsocket && .\gradlew.bat clean test
-cd ..\servidor-plassb && .\gradlew.bat clean test
-cd ..\servidor-ecoembes && .\gradlew.bat clean test
-```
-Los 3 proyectos compilan con `-Xlint:all` y **0 warnings**.
-
-### 5.4. Datos Semilla Precargados
-
-- **Personal (`personal_ecoembes`):** `ian.anaya@ecoembes.com`, `xabier.diaz@ecoembes.com`, `iker.diaz@ecoembes.com`, `inigo.fernandez@ecoembes.com` (contraseña para todos: `ecoembes123`).
-- **Contenedores (`contenedores`):** `CONT-001` a `CONT-009` en códigos postales `48001`–`48004` con histórico de 8 días.
-- **Plantas (`plantas_reciclaje` + servicios externos, horizonte 10 días):**
-  - `PLASSB`: `1,50 t` diarias (día `hoy + 1`: `0,02 t` para pruebas de error `400`).
-  - `CONTSOCKET`: `2,00 t` diarias (día `hoy`: `0,04 t` para pruebas de error `400`).
-
----
-
-## 6. Validación del Prototipo 2 en Swagger UI
-
-| # | Servidor | Operación | Entrada principal | HTTP | Captura |
-|---|---|---|---|---|---|
-| 01 | Ecoembes | `POST /api/auth/login` | `ian.anaya@ecoembes.com` / `ecoembes123` | `200` | `docs/capturas/01_login_ok.png` |
-| 02 | Ecoembes | `POST /api/auth/login` | Contraseña incorrecta | `401` | `docs/capturas/02_login_error_401.png` |
-| 03 | Ecoembes | `GET /api/contenedores` | Solo `token` | `200` | `docs/capturas/03_get_contenedores_ok.png` |
-| 04 | Ecoembes | `GET /api/contenedores` | `codigoPostal=48001`, `fecha=2026-12-02` | `200` | `docs/capturas/04_get_contenedores_zona_ok.png` |
-| 05 | Ecoembes | `POST /api/contenedores` | `CONT-010`, CP `48009`, `0.125 t` | `201` | `docs/capturas/05_create_contenedor_ok.png` |
-| 06 | Ecoembes | `POST /api/contenedores` | `CONT-001` duplicado | `400` | `docs/capturas/06_create_contenedor_duplicado_400.png` |
-| 07 | Ecoembes | `GET /api/contenedores/{id}/uso` | `CONT-001`, `2026-11-25` a `2026-12-02` | `200` | `docs/capturas/07_get_uso_contenedor_ok.png` |
-| 08 | Ecoembes | `GET /api/contenedores/{id}/uso` | Fechas invertidas (`fechaInicio > fechaFin`) | `400` | `docs/capturas/08_get_uso_contenedor_fechas_invalidas_400.png` |
-| 09 | Ecoembes | `PUT /api/contenedores/{id}/estado` | `CONT-010`, `0.08 t` → `NARANJA` | `200` | `docs/capturas/09_update_estado_contenedor_ok.png` |
-| 10 | Ecoembes | `GET /api/plantas` | `token` | `200` | `docs/capturas/10_get_plantas_ok.png` |
-| 11 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `PLASSB`, `2026-12-02` (`1.5 t`) | `200` | `docs/capturas/11_get_capacidad_plassb_ok.png` |
-| 12 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `CONTSOCKET`, `2026-12-03` (`2.0 t`) | `200` | `docs/capturas/12_get_capacidad_contsocket_ok.png` |
-| 13 | Ecoembes | `POST /api/asignaciones` | `PLASSB`, `["CONT-006"]`, `2026-12-04` (`ASIG-003`) | `201` | `docs/capturas/13_create_asignacion_plassb_ok.png` |
-| 14 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `PLASSB`, `2026-12-02` tras `ASIG-001` (`1.4275 t`) | `200` | `docs/capturas/14_get_capacidad_plassb_tras_asignacion_ok.png` |
-| 15 | Ecoembes | `POST /api/asignaciones` | `CONTSOCKET`, `["CONT-002"]`, `2026-12-03` (`ASIG-002`) | `201` | `docs/capturas/15_create_asignacion_contsocket_ok.png` |
-| 16 | Ecoembes | `GET /api/plantas/{id}/capacidad` | `CONTSOCKET`, `2026-12-03` tras `ASIG-002` (`1.9275 t`) | `200` | `docs/capturas/16_get_capacidad_contsocket_tras_asignacion_ok.png` |
-| 17 | Ecoembes | `POST /api/asignaciones` | `PLASSB`, `["CONT-003"]`, `2026-12-03` (`0.0960 > 0.0200`) | `400` | `docs/capturas/17_create_asignacion_plassb_capacidad_excedida_400.png` |
-| 18 | Ecoembes | `POST /api/asignaciones` | `CONTSOCKET`, `["CONT-003"]`, `2026-12-02` (`0.0960 > 0.0400`) | `400` | `docs/capturas/18_create_asignacion_contsocket_capacidad_excedida_400.png` |
-| 19 | Ecoembes | `POST /api/auth/logout` | `token` activo | `204` | `docs/capturas/19_logout_ok.png` |
-| 20 | Ecoembes | `GET /api/plantas` | `token` tras `logout` | `401` | `docs/capturas/20_llamada_tras_logout_401.png` |
-| 21 | PlasSB | `GET /api/plassb/capacidad` | `fecha=2026-12-02` (`1.4275 t`) | `200` | `docs/capturas/21_plassb_get_capacidad_ok.png` |
-| 22 | PlasSB | `GET /api/plassb/asignaciones` | Notificación persistida en H2 (`id=1`) | `200` | `docs/capturas/22_plassb_get_asignaciones_ok.png` |
-| 23 | PlasSB | `GET /api/plassb/capacidades` | Listado completo (10 días) | `200` | `docs/capturas/23_plassb_get_capacidades_ok.png` |
-
-### Evidencias de Validación (Capturas Swagger UI)
-
-#### Captura 01: Login correcto (`200 OK`)
-![01 Login OK](docs/capturas/01_login_ok.png)
-
-#### Captura 02: Login con contraseña incorrecta (`401 Unauthorized`)
-![02 Login Error 401](docs/capturas/02_login_error_401.png)
-
-#### Captura 03: Listado general de contenedores (`200 OK`)
-![03 Listar contenedores](docs/capturas/03_get_contenedores_ok.png)
-
-#### Captura 04: Contenedores filtrados por zona y fecha (`200 OK`)
-![04 Contenedores por zona](docs/capturas/04_get_contenedores_zona_ok.png)
-
-#### Captura 05: Creación de nuevo contenedor `CONT-010` (`201 Created`)
-![05 Crear contenedor](docs/capturas/05_create_contenedor_ok.png)
-
-#### Captura 06: Error al crear contenedor duplicado (`400 Bad Request`)
-![06 Error contenedor duplicado](docs/capturas/06_create_contenedor_duplicado_400.png)
-
-#### Captura 07: Consulta del histórico de uso entre fechas (`200 OK`)
-![07 Uso contenedor OK](docs/capturas/07_get_uso_contenedor_ok.png)
-
-#### Captura 08: Consulta de uso con fechas invertidas (`400 Bad Request`)
-![08 Uso contenedor fechas inválidas](docs/capturas/08_get_uso_contenedor_fechas_invalidas_400.png)
-
-#### Captura 09: Actualización diaria del estado del contenedor (`200 OK`)
-![09 Actualizar estado contenedor](docs/capturas/09_update_estado_contenedor_ok.png)
-
-#### Captura 10: Listado de plantas de reciclaje (`200 OK`)
-![10 Listar plantas](docs/capturas/10_get_plantas_ok.png)
-
-#### Captura 11: Capacidad disponible en PlasSB vía REST (`200 OK`)
-![11 Capacidad PlasSB](docs/capturas/11_get_capacidad_plassb_ok.png)
-
-#### Captura 12: Capacidad disponible en ContSocket vía Socket TCP (`200 OK`)
-![12 Capacidad ContSocket](docs/capturas/12_get_capacidad_contsocket_ok.png)
-
-#### Captura 13: Asignación válida en PlasSB (`201 Created`)
-![13 Asignación PlasSB OK](docs/capturas/13_create_asignacion_plassb_ok.png)
-
-#### Captura 14: Reducción de capacidad verificada en PlasSB (`200 OK`)
-![14 Capacidad PlasSB tras asignación](docs/capturas/14_get_capacidad_plassb_tras_asignacion_ok.png)
-
-#### Captura 15: Asignación válida en ContSocket (`201 Created`)
-![15 Asignación ContSocket OK](docs/capturas/15_create_asignacion_contsocket_ok.png)
-
-#### Captura 16: Reducción de capacidad verificada en ContSocket (`200 OK`)
-![16 Capacidad ContSocket tras asignación](docs/capturas/16_get_capacidad_contsocket_tras_asignacion_ok.png)
-
-#### Captura 17: Error de capacidad insuficiente en PlasSB (`400 Bad Request`)
-![17 Error capacidad PlasSB](docs/capturas/17_create_asignacion_plassb_capacidad_excedida_400.png)
-
-#### Captura 18: Error de capacidad insuficiente en ContSocket (`400 Bad Request`)
-![18 Error capacidad ContSocket](docs/capturas/18_create_asignacion_contsocket_capacidad_excedida_400.png)
-
-#### Captura 19: Cierre de sesión (`204 No Content`)
-![19 Logout OK](docs/capturas/19_logout_ok.png)
-
-#### Captura 20: Petición rechazada tras cerrar sesión (`401 Unauthorized`)
-![20 Llamada tras logout 401](docs/capturas/20_llamada_tras_logout_401.png)
-
-#### Captura 21: Consulta directa de capacidad en Swagger de PlasSB (`200 OK`)
-![21 PlasSB capacidad](docs/capturas/21_plassb_get_capacidad_ok.png)
-
-#### Captura 22: Notificación persistida en H2 de PlasSB (`200 OK`)
-![22 PlasSB asignaciones](docs/capturas/22_plassb_get_asignaciones_ok.png)
-
-#### Captura 23: Listado de capacidades persistidas en PlasSB (`200 OK`)
-![23 PlasSB capacidades](docs/capturas/23_plassb_get_capacidades_ok.png)
-
----
-
-## 7. Reflexión acerca del Uso de IA Generativa
-
-- **Asignatura:** Diseño de Software (Universidad de Deusto)
-- **Equipo:** `DS-05`
-- **Recurso de referencia:** https://www.petraai.org
-
-### 7.1. Herramientas y tareas concretas
-
-| Herramienta | Tareas concretas en el Prototipo 2 |
-|---|---|
-| **Antigravity / Gemini (asistente en el entorno de desarrollo)** | Análisis comparativo entre Prototipo 1 y requisitos del Prototipo 2; estructuración de los 3 proyectos Gradle independientes; migración del modelo de dominio a JPA + H2 (`@Entity` y DAOs `JpaRepository`); implementación de `PasarelaPlasSB`, `PasarelaContSocket` y `FactoriaPasarelasPlanta`; generación de tests JUnit 5 y verificación end-to-end contra Swagger UI. |
-| **ChatGPT / Claude (contraste de diseño)** | Revisión de alternativas de protocolo textual para Sockets TCP (`ContSocket`) y contraste de decisiones sobre desacoplamiento entre *AppService*, *Service Gateway* y *Factory*. |
-
-### 7.2. Aportaciones positivas
-
-- **Agilidad en la arquitectura multi-proyecto y migración a JPA:** permitió levantar rápidamente los 3 proyectos con configuración homogénea (`Java 17`, `-Xlint:all`, H2 en disco y Swagger UI), reduciendo tiempo en código repetitivo de DAOs, DTOs y manejadores globales de excepciones.
-- **Refuerzo de la separación de responsabilidades:** facilitó limpiar `PlantaReciclaje` para trasladar las capacidades diarias a los servicios externos reales y verificar que `ServicioPlantas` y `ServicioAsignaciones` permanecen completamente agnósticos al protocolo externo.
-- **Detección temprana de fallos y pruebas automatizadas:** ayudó a detectar avisos del compilador (`this-escape` en `Contenedor`) y a probar sistemáticamente los 23 escenarios reales en Swagger UI y persistencia tras reinicio.
-
-### 7.3. Aspectos críticos
-
-- **Antigravity / Gemini:** en ocasiones la IA tiende a proponer configuraciones o automatismos no pedidos (por ejemplo, mantener registros en memoria o añadir dependencias extra) si no se supervisan estrictamente las reglas del checklist del enunciado. Asimismo, en JPA/Hibernate, copiar la lógica en memoria de `Contenedor.historial` habría provocado conflictos de unicidad en el `flush()` si el equipo no hubiera revisado el ciclo de vida de las entidades (`managed` vs `detached` en `PersonalEcoembes` y actualización *in-place*).
-- **ChatGPT / Claude:** en protocolos por Sockets TCP las propuestas iniciales suelen omitir detalles críticos de entorno como `Locale.US` para los decimales (en Windows en español el punto/coma decimal rompe el parseo), timeouts de socket o cierres abruptos de H2 (`WRITE_DELAY=0`). Además, ninguna herramienta genera directamente archivos binarios de Visual Paradigm, por lo que el equipo tuvo que ejecutar *Instant Reverse* y validar los diagramas UML manualmente.
-
-### 7.4. Motivaciones
-
-Recurrimos a estas herramientas para acelerar la creación del esqueleto de los 3 proyectos, contrastar alternativas de diseño distribuido (REST + Sockets + JPA/H2) y automatizar baterías de prueba exhaustivas. De este modo, el equipo pudo centrar el esfuerzo en comprender y validar los patrones DAO, *Service Gateway* y *Factory*, asegurar la coherencia entre código y diagramas UML en Visual Paradigm y comprobar la persistencia real del sistema completo.
+En la carpeta [`docs/capturas/`](docs/capturas/) se incluyen las **23 capturas de pantalla** de Swagger UI que evidencian todas las operaciones válidas y casos de error (`400` y `401`) sobre Ecoembes (`01`–`20`) y PlasSB (`21`–`23`).
