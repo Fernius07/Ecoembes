@@ -30,7 +30,47 @@ En este **Prototipo 2**, el sistema se organiza en **3 proyectos Gradle independ
 
 ---
 
-## 2. Qué se Necesita (Requisitos Previos)
+## 2. Diseño del API REST+Socket de los Servicios Externos de las Plantas de Reciclaje
+
+El Servidor Ecoembes se integra con los dos servicios externos independientes correspondientes a las plantas de reciclaje (**PlasSB Ltd.** y **ContSocket Ltd.**), cada uno con su propia tecnología de comunicación y modelo de persistencia.
+
+### 2.1. Servicio Externo PlasSB Ltd. — API REST (Spring Boot + JPA + H2)
+
+- **Tecnología y persistencia:** desarrollado en **Spring Boot** (`servidor-plassb`, puerto `8081`) con persistencia relacional basada en **JPA + H2 en disco** (`jdbc:h2:file:./data/plassbdb;WRITE_DELAY=0`), exponiendo dos tablas: `capacidades_diarias` y `notificaciones_asignacion`.
+- **URL base:** `http://localhost:8081/api/plassb` (documentado en `http://localhost:8081/swagger-ui/index.html`).
+
+| Endpoint (`PlasSBController`) | Petición HTTP | Ruta | Parámetros / Cuerpo | Retorno | Códigos HTTP |
+|---|---|---|---|---|---|
+| `consultarCapacidad` | `GET` | `/api/plassb/capacidad` | Query param obligatorio: `fecha` (`LocalDate`, formato `yyyy-MM-dd`) | `CapacidadPlasSBDTO` (`fecha`, `toneladasMaximas`, `toneladasDisponibles`) | `200 OK`, `400 Bad Request` |
+| `listarCapacidades` | `GET` | `/api/plassb/capacidades` | Sin parámetros | `List<CapacidadPlasSBDTO>` ordenada por fecha ascendente | `200 OK` |
+| `registrarAsignacion` | `POST` | `/api/plassb/asignaciones` | Body JSON `NotificacionAsignacionDTO` (`fecha`, `totalContenedores`, `toneladasEstimadas`) | `ConfirmacionAsignacionDTO` (`idNotificacion`, `fecha`, `totalContenedores`, `toneladasEstimadas`, `toneladasDisponiblesRestantes`, `fechaRecepcion`) | `201 Created`, `400 Bad Request` |
+| `listarNotificaciones` | `GET` | `/api/plassb/asignaciones` | Sin parámetros | `List<ConfirmacionAsignacionDTO>` ordenada por `id` ascendente | `200 OK` |
+
+**Descripción detallada de los endpoints de PlasSB:**
+1. **`GET /api/plassb/capacidad` (`consultarCapacidad`):** recibe la fecha de consulta como parámetro `fecha` (`yyyy-MM-dd`) y busca el registro correspondiente en H2 (`CapacidadDiariaDAO`). Devuelve `200 OK` con `CapacidadPlasSBDTO` (`{"fecha": "2026-12-02", "toneladasMaximas": 1.5, "toneladasDisponibles": 1.5}`), o `400 Bad Request` (`ErrorDTO`) si la fecha falta, tiene formato inválido o está fuera del horizonte de 10 días registrado.
+2. **`GET /api/plassb/capacidades` (`listarCapacidades`):** no recibe parámetros y devuelve `200 OK` con la lista completa de capacidades diarias almacenadas en H2 para inspeccionar el horizonte disponible.
+3. **`POST /api/plassb/asignaciones` (`registrarAsignacion`):** recibe en el cuerpo JSON un `NotificacionAsignacionDTO` validado (`fecha` obligatoria, `totalContenedores > 0`, `toneladasEstimadas >= 0`). De forma transaccional (`@Transactional`), comprueba que existe capacidad registrada en H2 para esa fecha y que `toneladasEstimadas <= toneladasDisponibles`; descuenta las toneladas en `capacidades_diarias`, guarda la notificación en `notificaciones_asignacion` y devuelve `201 Created` con `ConfirmacionAsignacionDTO`. Si la fecha no existe o la capacidad es insuficiente, devuelve `400 Bad Request` (`ErrorDTO`).
+4. **`GET /api/plassb/asignaciones` (`listarNotificaciones`):** no recibe parámetros y devuelve `200 OK` con el listado de todas las notificaciones de asignación persistidas en H2 junto con la capacidad restante de su fecha.
+
+---
+
+### 2.2. Servicio Externo ContSocket Ltd. — Protocolo Socket TCP (Memoria)
+
+- **Tecnología y persistencia:** desarrollado en Java estándar con **Sockets TCP** (`ServerSocket` multihilo en `servidor-contsocket`, puerto `9090` configurable en `config.properties`) y **persistencia en memoria** mediante un mapa concurrente de capacidades diarias (`ConcurrentHashMap<LocalDate, CapacidadDiaria>`) y una lista concurrente de notificaciones recibidas (`CopyOnWriteArrayList<RegistroNotificacion>`).
+- **Formato del protocolo:** comunicación orientada a línea (`\n`), codificación `UTF-8`, delimitador de campos `;` y formato decimal inglés (`Locale.US`, punto decimal `.`).
+
+| Operación (`ProcesadorComandosContSocket`) | Petición enviada por Socket | Parámetros | Retorno en caso correcto (`OK`) | Retorno en caso de error (`ERROR`) |
+|---|---|---|---|---|
+| `consultarCapacidad` | `CONSULTAR_CAPACIDAD;<YYYY-MM-DD>` | `fecha` en formato ISO `YYYY-MM-DD` | `OK;<toneladasDisponibles>` (5 decimales) | `ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
+| `registrarAsignacion` | `NOTIFICAR_ASIGNACION;<YYYY-MM-DD>;<totalContenedores>;<toneladasEstimadas>` | `fecha` (`YYYY-MM-DD`), `totalContenedores` (`int > 0`), `toneladasEstimadas` (`double >= 0`) | `OK;<toneladasDisponiblesRestantes>` (5 decimales) | `ERROR;CAPACIDAD_INSUFICIENTE;<detalle>`<br>`ERROR;FECHA_NO_DISPONIBLE;<detalle>`<br>`ERROR;PETICION_INVALIDA;<detalle>` |
+
+**Descripción detallada del intercambio por Socket en ContSocket:**
+1. **`CONSULTAR_CAPACIDAD;<YYYY-MM-DD>`:** `ProcesadorComandosContSocket` valida el formato de comando y fecha, consulta el mapa en memoria `AlmacenContSocketMemoria` y devuelve `OK;<toneladasDisponibles>` (por ejemplo, `CONSULTAR_CAPACIDAD;2026-12-03` → `OK;2.00000`). Si la fecha no existe en el horizonte de 10 días devuelve `ERROR;FECHA_NO_DISPONIBLE;<mensaje>`.
+2. **`NOTIFICAR_ASIGNACION;<YYYY-MM-DD>;<totalContenedores>;<toneladasEstimadas>`:** de forma atómica (`synchronized` sobre la capacidad del día), comprueba que `totalContenedores > 0`, `toneladasEstimadas >= 0` y `toneladasEstimadas <= toneladasDisponibles`. Si es válido, descuenta la capacidad en memoria, añade el `RegistroNotificacion` y devuelve `OK;<toneladasRestantes>` (ej. `NOTIFICAR_ASIGNACION;2026-12-03;1;0.07250` → `OK;1.92750`). Si se excede la capacidad disponible devuelve `ERROR;CAPACIDAD_INSUFICIENTE;<mensaje>`.
+
+---
+
+## 3. Qué se Necesita (Requisitos Previos)
 
 Antes de descargar e importar el proyecto, asegúrate de contar con lo siguiente:
 
@@ -46,9 +86,9 @@ Antes de descargar e importar el proyecto, asegúrate de contar con lo siguiente
 
 ---
 
-## 3. Cómo Configurar el JDK (21 o 25)
+## 4. Cómo Configurar el JDK (21 o 25)
 
-### 3.1. En el Sistema Operativo (para terminal y herramientas externas)
+### 4.1. En el Sistema Operativo (para terminal y herramientas externas)
 
 - **Windows (PowerShell):**
   Comprueba qué versión está activa ejecutando `java -version`. Si no es 21 ni 25, apunta `JAVA_HOME` a tu carpeta del JDK 21 o 25 (por ejemplo en la sesión actual o en *Variables de entorno del sistema*):
@@ -65,7 +105,7 @@ Antes de descargar e importar el proyecto, asegúrate de contar con lo siguiente
   java -version
   ```
 
-### 3.2. En Eclipse (JRE instalado + Gradle / Buildship)
+### 4.2. En Eclipse (JRE instalado + Gradle / Buildship)
 
 Aunque tu sistema tenga varias versiones de Java instaladas, Eclipse usa dos configuraciones independientes que conviene dejar apuntando al **JDK 21 o JDK 25**:
 
@@ -81,7 +121,7 @@ Aunque tu sistema tenga varias versiones de Java instaladas, Eclipse usa dos con
 
 ---
 
-## 4. Guía Paso a Paso: Descargar, Importar, Ejecutar y Probar
+## 5. Guía Paso a Paso: Descargar, Importar, Ejecutar y Probar
 
 ### Paso 1: Descargar el Proyecto
 
@@ -108,7 +148,7 @@ Debes importar **cada una de las 3 carpetas como un proyecto Gradle independient
    - `servidor-plassb`
    - `servidor-ecoembes`
 4. Si tras importar algún proyecto aparece con una **X roja** o sin la **`J`** de proyecto Java:
-   - Revisa la sección **3.2** (que **Gradle > Java home** apunte a JDK 21 o 25).
+   - Revisa la sección **4.2** (que **Gradle > Java home** apunte a JDK 21 o 25).
    - Selecciona los 3 proyectos en el *Package Explorer*, haz clic derecho > **Gradle > Refresh Gradle Project**.
 5. Una vez sincronizados, verás la **`J`** en los 3 proyectos y la etiqueta **`[boot]`** en `servidor-plassb` y `servidor-ecoembes`.
 
@@ -157,7 +197,7 @@ Abre **3 terminales** (una por servidor) con `JAVA_HOME` apuntando a JDK 21 o 25
 
 ### Paso 4: Probar el Proyecto
 
-#### 4.1. Datos Precargados de Prueba
+#### 5.1. Datos Precargados de Prueba
 Al arrancar por primera vez se cargan automáticamente los siguientes datos:
 
 - **Personal de Ecoembes (contraseña común: `ecoembes123`):**
@@ -170,7 +210,7 @@ Al arrancar por primera vez se cargan automáticamente los siguientes datos:
   - `PLASSB` (*PlasSB Ltd.*): `1.50 t` diarias, excepto **mañana (`hoy + 1`)** que tiene **`0.02 t`** para poder probar errores `400` de capacidad insuficiente.
   - `CONTSOCKET` (*ContSocket Ltd.*): `2.00 t` diarias, excepto **hoy** que tiene **`0.04 t`** para poder probar errores `400` de capacidad insuficiente.
 
-#### 4.2. Recorrido de Pruebas en Swagger UI
+#### 5.2. Recorrido de Pruebas en Swagger UI
 
 1. Abre **Swagger UI de Ecoembes**: http://localhost:8080/swagger-ui/index.html
 2. **Login (`POST /api/auth/login`):**
@@ -199,7 +239,7 @@ Al arrancar por primera vez se cargan automáticamente los siguientes datos:
 7. **Logout (`POST /api/auth/logout`):**
    - Cierra sesión con tu `token` → **`204 No Content`**. Cualquier llamada posterior con ese token devolverá **`401 Unauthorized`**.
 
-#### 4.3. Inspeccionar las Bases de Datos H2 y Probar la Persistencia tras Reinicio
+#### 5.3. Inspeccionar las Bases de Datos H2 y Probar la Persistencia tras Reinicio
 
 - **Consola H2 de Ecoembes:** http://localhost:8080/h2-console
   - *JDBC URL:* `jdbc:h2:file:./data/ecoembesdb;WRITE_DELAY=0` | *User Name:* `sa` | *Password:* *(vacío)*
@@ -207,7 +247,7 @@ Al arrancar por primera vez se cargan automáticamente los siguientes datos:
   - *JDBC URL:* `jdbc:h2:file:./data/plassbdb;WRITE_DELAY=0` | *User Name:* `sa` | *Password:* *(vacío)*
 - **Prueba de persistencia al reiniciar:** detén `servidor-ecoembes` y `servidor-plassb`, vuélvelos a arrancar, haz `login` de nuevo y comprueba que `CONT-010`, las asignaciones creadas y la capacidad reducida en `PLASSB` siguen intactas en disco (las bases se guardan en las carpetas `./data/` de cada proyecto; si alguna vez quieres resetear los datos de prueba desde cero, detén ambos servidores y borra sus carpetas `data/`).
 
-#### 4.4. Ejecutar los Tests Automatizados (JUnit 5)
+#### 5.4. Ejecutar los Tests Automatizados (JUnit 5)
 
 - **Desde Eclipse:** clic derecho sobre cada proyecto (`servidor-contsocket`, `servidor-plassb`, `servidor-ecoembes`) > **Run As > JUnit Test**.
 - **Desde terminal:**
@@ -219,22 +259,22 @@ Al arrancar por primera vez se cargan automáticamente los siguientes datos:
 
 ---
 
-## 5. Diagramas UML
+## 6. Diagramas UML
 
-### 5.1. Diagrama de Clases — Servidor Ecoembes (`com.ecoembes`)
+### 6.1. Diagrama de Clases — Servidor Ecoembes (`com.ecoembes`)
 ![Diagrama de Clases - Servidor Ecoembes](docs/diagramas/ecoembes.png)
 
-### 5.2. Diagrama de Clases — Servicio Externo PlasSB (`com.plassb`)
+### 6.2. Diagrama de Clases — Servicio Externo PlasSB (`com.plassb`)
 ![Diagrama de Clases - Servidor PlasSB](docs/diagramas/plassb.png)
 
-### 5.3. Diagrama de Clases — Servicio Externo ContSocket (`com.contsocket`)
+### 6.3. Diagrama de Clases — Servicio Externo ContSocket (`com.contsocket`)
 ![Diagrama de Clases - Servidor ContSocket](docs/diagramas/consocket.png)
 
-### 5.4. Diagrama de Secuencia Detallado — Consulta de la Capacidad de las Plantas de Reciclaje
+### 6.4. Diagrama de Secuencia Detallado — Consulta de la Capacidad de las Plantas de Reciclaje
 ![Diagrama de Secuencia - Consulta de Capacidad de Plantas](docs/diagramas/Consulta%20Capacidad%20Plantas.png)
 
 ---
 
-## 6. Evidencias de Validación (`docs/capturas/`)
+## 7. Evidencias de Validación (`docs/capturas/`)
 
 En la carpeta [`docs/capturas/`](docs/capturas/) se incluyen las **23 capturas de pantalla** de Swagger UI que evidencian todas las operaciones válidas y casos de error (`400` y `401`) sobre Ecoembes (`01`–`20`) y PlasSB (`21`–`23`).
