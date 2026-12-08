@@ -1,23 +1,18 @@
 package com.ecoembes.externo;
 
 import com.ecoembes.excepcion.ExcepcionNoEncontrado;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
-import org.springframework.web.client.RestTemplate;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
 
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+@SpringBootTest
 class FactoriaPasarelasPlantaTest {
 
-    private final FactoriaPasarelasPlanta factoria = new FactoriaPasarelasPlanta(
-            new RestTemplate(),
-            new ObjectMapper(),
-            "localhost",
-            8081,
-            "localhost",
-            9090
-    );
+    @Autowired
+    private FactoriaPasarelasPlanta factoria;
 
     @Test
     void testFactoriaDevuelvePasarelasCorrectasSegunIdPlanta() {

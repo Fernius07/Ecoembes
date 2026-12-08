@@ -1,36 +1,18 @@
 package com.ecoembes.externo;
 
 import com.ecoembes.excepcion.ExcepcionNoEncontrado;
-import com.fasterxml.jackson.databind.ObjectMapper;
-import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.ApplicationContext;
 import org.springframework.stereotype.Component;
-import org.springframework.web.client.RestTemplate;
 
 import java.util.Locale;
 
 @Component
 public class FactoriaPasarelasPlanta {
 
-    private final RestTemplate restTemplate;
-    private final ObjectMapper objectMapper;
-    private final String plasSbHost;
-    private final int plasSbPort;
-    private final String contSocketHost;
-    private final int contSocketPort;
+    private final ApplicationContext applicationContext;
 
-    public FactoriaPasarelasPlanta(
-            RestTemplate restTemplate,
-            ObjectMapper objectMapper,
-            @Value("${plantas.plassb.host}") String plasSbHost,
-            @Value("${plantas.plassb.port}") int plasSbPort,
-            @Value("${plantas.contsocket.host}") String contSocketHost,
-            @Value("${plantas.contsocket.port}") int contSocketPort) {
-        this.restTemplate = restTemplate;
-        this.objectMapper = objectMapper;
-        this.plasSbHost = plasSbHost;
-        this.plasSbPort = plasSbPort;
-        this.contSocketHost = contSocketHost;
-        this.contSocketPort = contSocketPort;
+    public FactoriaPasarelasPlanta(ApplicationContext applicationContext) {
+        this.applicationContext = applicationContext;
     }
 
     public PasarelaPlanta obtenerPasarela(String idPlanta) {
@@ -38,8 +20,8 @@ public class FactoriaPasarelasPlanta {
             throw new ExcepcionNoEncontrado("El identificador de planta no puede estar vacío");
         }
         return switch (idPlanta.trim().toUpperCase(Locale.ROOT)) {
-            case "PLASSB" -> new PasarelaPlasSB(restTemplate, objectMapper, plasSbHost, plasSbPort);
-            case "CONTSOCKET" -> new PasarelaContSocket(contSocketHost, contSocketPort);
+            case "PLASSB" -> applicationContext.getBean(PasarelaPlasSB.class);
+            case "CONTSOCKET" -> applicationContext.getBean(PasarelaContSocket.class);
             default -> throw new ExcepcionNoEncontrado(
                     "No existe pasarela configurada para la planta: " + idPlanta);
         };

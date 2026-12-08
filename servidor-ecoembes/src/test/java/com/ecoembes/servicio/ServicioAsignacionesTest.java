@@ -14,13 +14,12 @@ import com.ecoembes.excepcion.ExcepcionNoEncontrado;
 import com.ecoembes.excepcion.ExcepcionPeticionInvalida;
 import com.ecoembes.externo.FactoriaPasarelasPlanta;
 import com.ecoembes.externo.PasarelaPlanta;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.context.ApplicationContext;
 import org.springframework.transaction.annotation.Transactional;
-import org.springframework.web.client.RestTemplate;
 
 import java.time.LocalDate;
 import java.util.HashMap;
@@ -49,6 +48,9 @@ class ServicioAsignacionesTest {
 
     @Autowired
     private EnsambladorDTO ensamblador;
+
+    @Autowired
+    private ApplicationContext applicationContext;
 
     private Map<LocalDate, Double> capacidadesSimuladas;
     private ServicioAsignaciones servicioAsignaciones;
@@ -79,8 +81,7 @@ class ServicioAsignacionesTest {
             }
         };
 
-        FactoriaPasarelasPlanta factoriaSimulada = new FactoriaPasarelasPlanta(
-                new RestTemplate(), new ObjectMapper(), "localhost", 8081, "localhost", 9090) {
+        FactoriaPasarelasPlanta factoriaSimulada = new FactoriaPasarelasPlanta(applicationContext) {
             @Override
             public PasarelaPlanta obtenerPasarela(String idPlanta) {
                 if ("PLASSB".equalsIgnoreCase(idPlanta)) {

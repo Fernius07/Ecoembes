@@ -2,6 +2,8 @@ package com.ecoembes.externo;
 
 import com.ecoembes.excepcion.ExcepcionPeticionInvalida;
 import com.ecoembes.excepcion.ExcepcionServicioExterno;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.stereotype.Component;
 
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -14,6 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.util.Locale;
 
+@Component
 public class PasarelaContSocket implements PasarelaPlanta {
 
     private static final int TIMEOUT_MS = 5000;
@@ -21,7 +24,9 @@ public class PasarelaContSocket implements PasarelaPlanta {
     private final String host;
     private final int port;
 
-    public PasarelaContSocket(String host, int port) {
+    public PasarelaContSocket(
+            @Value("${plantas.contsocket.host}") String host,
+            @Value("${plantas.contsocket.port}") int port) {
         this.host = host;
         this.port = port;
     }

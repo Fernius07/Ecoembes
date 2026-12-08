@@ -5,20 +5,27 @@ import com.ecoembes.excepcion.ExcepcionNoEncontrado;
 import com.ecoembes.excepcion.ExcepcionPeticionInvalida;
 import com.ecoembes.excepcion.ExcepcionServicioExterno;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 
 import java.time.LocalDate;
 
+@Component
 public class PasarelaPlasSB implements PasarelaPlanta {
 
     private final RestTemplate restTemplate;
     private final ObjectMapper objectMapper;
     private final String baseUrl;
 
-    public PasarelaPlasSB(RestTemplate restTemplate, ObjectMapper objectMapper, String host, int port) {
+    public PasarelaPlasSB(
+            RestTemplate restTemplate,
+            ObjectMapper objectMapper,
+            @Value("${plantas.plassb.host}") String host,
+            @Value("${plantas.plassb.port}") int port) {
         this.restTemplate = restTemplate;
         this.objectMapper = objectMapper;
         this.baseUrl = "http://" + host + ":" + port + "/api/plassb";
